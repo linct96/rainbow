@@ -618,7 +618,7 @@ read_node_address() {
 }
 
 read_node_details() {
-  local input
+  local default_domain input
 
   if [[ "$NODE_TYPE" == "ws" ]]; then
     read_ws_node_details
@@ -629,14 +629,34 @@ read_node_details() {
     return
   fi
 
-  read_node_port || return
-  read_node_address
-
-  NODE_SERVER_NAME=$(detect_reality_server_name)
-  info "已选择内置 REALITY 伪装域名：$NODE_SERVER_NAME"
+  if [[ "$NODE_TYPE" == "xhttp-h3" ]]; then
+    read_node_port udp || return
+    IFS= read -r input < "$TLS_DOMAIN_FILE" || return 1
+    default_domain="h3.${input}"
+    while true; do
+      read -r -p "请输入 TLS 域名 [${default_domain}]：" input || return 1
+      NODE_SERVER_NAME=$(normalize_domain "${input:-$default_domain}")
+      if valid_domain "$NODE_SERVER_NAME" && openssl x509 -in "$ACME_TLS_CERT" \
+        -noout -checkhost "$NODE_SERVER_NAME" >/dev/null; then
+        break
+      fi
+      printf '请输入当前 ACME 证书覆盖的有效域名。\n' >&2
+    done
+    while true; do
+      read -r -p "请输入节点 IP 或域名 [${NODE_SERVER_NAME}]：" input || return 1
+      NODE_ADDRESS=${input:-$NODE_SERVER_NAME}
+      [[ "$NODE_ADDRESS" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] && break
+      printf '节点地址格式错误。\n' >&2
+    done
+  else
+    read_node_port || return
+    read_node_address
+    NODE_SERVER_NAME=$(detect_reality_server_name)
+    info "已选择内置 REALITY 伪装域名：$NODE_SERVER_NAME"
+  fi
 
   NODE_PATH=""
-  if [[ "$NODE_TYPE" == "xhttp" ]]; then
+  if [[ "$NODE_TYPE" == "xhttp" || "$NODE_TYPE" == "xhttp-h3" ]]; then
     read -r -p '请输入 XHTTP 路径（直接回车随机生成）：' input
     NODE_PATH=${input:-/$(random_hex 4)}
     [[ "$NODE_PATH" == /* ]] || NODE_PATH="/$NODE_PATH"
@@ -649,8 +669,9 @@ read_node_details() {
 }
 
 resolve_xray_cli_node_details() {
-  local current_tag="rainbow-vless-${NODE_TYPE}" index start
+  local current_tag="rainbow-vless-${NODE_TYPE}" index start protocol="tcp"
   local -a cf_ports=(443 2053 2083 2087 2096 8443)
+  [[ "$NODE_TYPE" != "xhttp-h3" ]] || protocol="udp"
 
   if [[ -z "$NODE_PORT" ]]; then
     if [[ "$NODE_TYPE" == "ws" ]]; then
@@ -670,13 +691,13 @@ resolve_xray_cli_node_details() {
         return
       }
     else
-      NODE_PORT=$(random_high_port) || {
+      NODE_PORT=$(random_high_port "$protocol") || {
         xray_cli_error '未找到可用的随机端口。'
         return
       }
     fi
     info "已选择随机端口：$NODE_PORT"
-  elif port_in_use "$NODE_PORT" && ! jq -e --arg tag "$current_tag" \
+  elif port_in_use "$NODE_PORT" "$protocol" && ! jq -e --arg tag "$current_tag" \
     --argjson port "$NODE_PORT" \
     'any(.inbounds[]?; .tag == $tag and .port == $port)' \
     "$XRAY_HOME/config.json" >/dev/null; then
@@ -697,6 +718,15 @@ resolve_xray_cli_node_details() {
         }
       fi
       [[ "$NODE_TYPE" != "xhttp" ]] || NODE_PATH=${NODE_PATH:-/$(random_hex 4)}
+      ;;
+    xhttp-h3)
+      NODE_ADDRESS=${NODE_ADDRESS:-$NODE_SERVER_NAME}
+      openssl x509 -in "$ACME_TLS_CERT" -noout -checkhost "$NODE_SERVER_NAME" \
+        >/dev/null || {
+          xray_cli_error "当前 ACME 证书不包含域名：$NODE_SERVER_NAME"
+          return
+        }
+      NODE_PATH=${NODE_PATH:-/$(random_hex 4)}
       ;;
     ws)
       NODE_ADDRESS=${NODE_ADDRESS:-$NODE_SERVER_NAME}
@@ -1160,11 +1190,11 @@ generate_xray_credentials() {
     [[ "$NODE_UUID" =~ ^[0-9a-fA-F-]{36}$ ]]
     return
   fi
-  if [[ "$NODE_TYPE" == ws* ]]; then
+  if [[ "$NODE_TYPE" == ws* || "$NODE_TYPE" == "xhttp-h3" ]]; then
     NODE_PRIVATE_KEY=""
     NODE_PUBLIC_KEY=""
     NODE_SHORT_ID=""
-    if [[ "${VLESS_ENCRYPTION_ENABLED:-0}" == "1" ]]; then
+    if [[ "$NODE_TYPE" == ws* && "${VLESS_ENCRYPTION_ENABLED:-0}" == "1" ]]; then
       encryption_output=$("$XRAY_HOME/xray" vlessenc) || return 1
       NODE_DECRYPTION=$(awk -F '"' '/"decryption"/ { value=$4 } END { print value }' \
         <<<"$encryption_output")
@@ -1194,6 +1224,7 @@ write_xray_node_config() {
 
   case "$NODE_TYPE" in
     xhttp) network="xhttp"; security="reality"; flow="" ;;
+    xhttp-h3) network="xhttp"; security="tls"; flow="" ;;
     tcp) network="tcp"; security="reality"; flow="xtls-rprx-vision" ;;
     ws) network="ws"; security="tls"; flow="" ;;
     ws-tunnel | ws-named-tunnel) network="ws"; security="none"; flow="" ;;
@@ -1239,7 +1270,7 @@ write_xray_node_config() {
         (
           (.tag // "") == "" and
           .protocol == "vless" and
-          $network != "ws" and
+          $security == "reality" and
           .streamSettings.security == "reality" and
           (if $network == "tcp" then
             (.streamSettings.network // "tcp") == "tcp" or
@@ -1285,15 +1316,15 @@ write_xray_node_config() {
             + if $network == "ws" then
                 {wsSettings: ({path: $path}
                   + if $security == "tls" then {host: $server_name} else {} end)}
-                + if $security == "tls" then {
-                    tlsSettings: {
-                      certificates: [{
-                        certificateFile: $certificate_file,
-                        keyFile: $key_file
-                      }]
-                    }
-                  } else {} end
-              else {
+              else {} end
+            + if $security == "tls" then {
+                tlsSettings: ({
+                  certificates: [{
+                    certificateFile: $certificate_file,
+                    keyFile: $key_file
+                  }]
+                } + if $network == "xhttp" then {alpn: ["h3"]} else {} end)
+              } elif $security == "reality" then {
                 realitySettings: {
                   show: false,
                   target: $target,
@@ -1302,7 +1333,7 @@ write_xray_node_config() {
                   privateKey: $private_key,
                   shortIds: [$short_id]
                 }
-              } end
+              } else {} end
             + if $network == "xhttp" then {xhttpSettings: {path: $path}} else {} end
           ),
           sniffing: {
@@ -1389,6 +1420,10 @@ write_xray_client_block() {
   encoded_encryption=$(jq -rn --arg value "${NODE_ENCRYPTION:-none}" '$value | @uri')
 
   case "$NODE_TYPE" in
+    xhttp-h3)
+      encoded_path=$(jq -rn --arg value "$NODE_PATH" '$value | @uri')
+      uri="vless://${uuid}@${NODE_ADDRESS}:${NODE_PORT}?encryption=none&security=tls&sni=${NODE_SERVER_NAME}&alpn=h3&type=xhttp&path=${encoded_path}&mode=auto#${encoded_label}"
+      ;;
     xhttp)
       encoded_path=$(jq -rn --arg value "$NODE_PATH" '$value | @uri')
       uri="vless://${uuid}@${NODE_ADDRESS}:${NODE_PORT}?encryption=none&security=reality&sni=${NODE_SERVER_NAME}&fp=chrome&pbk=${NODE_PUBLIC_KEY}&sid=${NODE_SHORT_ID}&type=xhttp&path=${encoded_path}&mode=auto#${encoded_label}"
@@ -1417,6 +1452,12 @@ write_xray_client_block() {
       "WebSocket 路径：$NODE_PATH" \
       "VLESS ENC：$([[ "${NODE_ENCRYPTION:-none}" == "none" ]] \
         && printf '未启用' || printf '已启用')" \
+      "UUID：$uuid" >> "$client_file"
+  elif [[ "$NODE_TYPE" == "xhttp-h3" ]]; then
+    printf '%s\n' \
+      "服务域名：$NODE_SERVER_NAME" \
+      "XHTTP 路径：$NODE_PATH" \
+      'ALPN：h3' \
       "UUID：$uuid" >> "$client_file"
   else
     printf '%s\n' \
@@ -1456,6 +1497,7 @@ save_xray_client_info() {
   prefix=$(get_node_prefix)
   case "$NODE_TYPE" in
     xhttp) label="${prefix}-XHTTP" ;;
+    xhttp-h3) label="${prefix}-H3" ;;
     tcp) label="${prefix}-TCP" ;;
     ws) label="${prefix}-CDN" ;;
     ws-tunnel | ws-named-tunnel) label="${prefix}-TUNNEL" ;;
@@ -1482,6 +1524,9 @@ save_xray_client_info() {
   printf '\n节点搭建完成：\n'
   cat "$client_file"
   printf '全部客户端信息已保存至：%s\n\n' "$all_clients"
+  if [[ "$NODE_TYPE" == "xhttp-h3" ]]; then
+    warn "直连 H3：域名请使用 DNS only；请在防火墙及云安全组放行 UDP ${NODE_PORT}，不自动回退 H2。"
+  fi
 }
 
 refresh_xray_client_info() {
@@ -1489,7 +1534,7 @@ refresh_xray_client_info() {
 
   [[ -d "$XRAY_HOME" ]] || return
   install -m 0600 /dev/null "$all_clients"
-  for type in xhttp tcp ws ws-tunnel ws-named-tunnel; do
+  for type in xhttp xhttp-h3 tcp ws ws-tunnel ws-named-tunnel; do
     client_file="$XRAY_HOME/client-${type}.txt"
     [[ -f "$client_file" ]] || continue
     [[ ! -s "$all_clients" ]] || printf '\n' >> "$all_clients"
@@ -1719,8 +1764,9 @@ setup_xray_node() {
     printf '搭建节点需要 ss 命令。\n' >&2
     return 1
   }
-  if [[ "$NODE_TYPE" == "ws" ]] && ! valid_acme_certificate; then
-    printf 'VLESS + WebSocket 节点必须先通过证书管理配置有效的 ACME 证书。\n' >&2
+  if [[ "$NODE_TYPE" == "ws" || "$NODE_TYPE" == "xhttp-h3" ]] \
+    && ! valid_acme_certificate; then
+    printf '此 TLS 节点必须先通过证书管理配置有效的 ACME 证书。\n' >&2
     return 1
   fi
 
@@ -1897,12 +1943,13 @@ discover_removable_nodes() {
       printf 'Xray 配置格式错误，无法读取节点。\n' >&2
       return 1
     }
-    for type in xhttp tcp ws ws-tunnel ws-named-tunnel; do
+    for type in xhttp xhttp-h3 tcp ws ws-tunnel ws-named-tunnel; do
       tag="rainbow-vless-${type}"
       jq -e --arg tag "$tag" 'any(.inbounds[]?; .tag == $tag)' \
         "$XRAY_HOME/config.json" >/dev/null || continue
       case "$type" in
         xhttp) label="VLESS + REALITY + XHTTP" ;;
+        xhttp-h3) label="VLESS + XHTTP + TLS + H3" ;;
         tcp) label="VLESS + REALITY + TCP" ;;
         ws) label="VLESS + TLS + WebSocket CDN" ;;
         ws-tunnel) label="VLESS + WebSocket Tunnel（临时）" ;;
@@ -2118,7 +2165,8 @@ manage_node_edit() {
   type=${REMOVE_NODE_TYPES[index]}
   current_port=$(get_managed_node_port "$engine" "$type") || return 1
   protocol="tcp"
-  [[ "$type" != "tuic" && "$type" != "hysteria2" ]] || protocol="udp"
+  [[ "$type" != "tuic" && "$type" != "hysteria2" && "$type" != "xhttp-h3" ]] \
+    || protocol="udp"
   command -v ss >/dev/null 2>&1 || {
     printf '编辑节点需要 ss 命令。\n' >&2
     return 1
@@ -2374,16 +2422,18 @@ manage_xray_nodes() {
       '2) VLESS + REALITY + TCP' \
       '3) VLESS + TLS + WebSocket + Cloudflare CDN' \
       '4) VLESS + WebSocket + Cloudflare Tunnel' \
+      '5) VLESS + XHTTP + TLS + H3（直连）' \
       '0) 返回' \
       ''
-    read -r -p '请输入 [0/1/2/3/4]：' choice
+    read -r -p '请输入 [0/1/2/3/4/5]：' choice
     case "$choice" in
       1) NODE_TYPE="xhttp"; setup_xray_node || true; pause_menu ;;
       2) NODE_TYPE="tcp"; setup_xray_node || true; pause_menu ;;
       3) NODE_TYPE="ws"; setup_xray_node || true; pause_menu ;;
       4) NODE_TYPE="ws-tunnel"; setup_xray_node || true; pause_menu ;;
+      5) NODE_TYPE="xhttp-h3"; setup_xray_node || true; pause_menu ;;
       0) return ;;
-      *) printf '无效选项，请输入 0、1、2、3 或 4。\n' >&2 ;;
+      *) printf '无效选项，请输入 0、1、2、3、4 或 5。\n' >&2 ;;
     esac
   done
 }
@@ -2696,8 +2746,8 @@ remove_acme_certificate() {
   local answer assume_yes=${1:-0} config_file="$TMP_DIR/remove-acme.json" type
   local config_backup="$TMP_DIR/remove-acme.backup" timer_was_enabled=0
   local xray_config="$TMP_DIR/remove-acme-xray.json"
-  local xray_backup="$TMP_DIR/remove-acme-xray.backup" ws_removed=0
-  local -a removed_types=()
+  local xray_backup="$TMP_DIR/remove-acme-xray.backup" xray_types_json
+  local -a removed_types=() xray_removed_types=()
 
   if [[ ! -e "$ACME_TLS_CERT" && ! -e "$ACME_TLS_KEY" \
     && ! -e "$TLS_DOMAIN_FILE" && ! -e "$ACME_CF_TOKEN_FILE" ]]; then
@@ -2765,22 +2815,22 @@ remove_acme_certificate() {
     fi
   fi
 
-  if [[ -x "$XRAY_HOME/xray" && -f "$XRAY_HOME/config.json" ]] \
-    && jq -e 'any(.inbounds[]?; .tag == "rainbow-vless-ws")' \
-      "$XRAY_HOME/config.json" >/dev/null; then
-    if ! jq '
-      .inbounds = [(.inbounds // [])[] | select(.tag != "rainbow-vless-ws")]
-      | .routing = ((.routing // {}) | .rules = [
-          (.rules // [])[]
-          | select(((.user // []) | index("rainbow-ws-warp")) == null)
-        ])
-      | ([.routing.rules[]? | select((.outboundTag // "") == "rainbow-warp")]
-          | length > 0) as $needs_warp
-      | if $needs_warp then .
-        else .outbounds = ((.outbounds // [])
-          | map(select((.tag // "") != "rainbow-warp")))
-        end
-    ' "$XRAY_HOME/config.json" > "$xray_config" \
+  if [[ -x "$XRAY_HOME/xray" && -f "$XRAY_HOME/config.json" ]]; then
+    for type in ws xhttp-h3; do
+      if jq -e --arg tag "rainbow-vless-${type}" --arg cert "$ACME_TLS_CERT" \
+        --arg key "$ACME_TLS_KEY" '
+          any(.inbounds[]?; .tag == $tag and
+            any(.streamSettings.tlsSettings.certificates[]?;
+              .certificateFile == $cert or .keyFile == $key))
+        ' "$XRAY_HOME/config.json" >/dev/null; then
+        xray_removed_types+=("$type")
+      fi
+    done
+  fi
+  if ((${#xray_removed_types[@]})); then
+    xray_types_json=$(printf '%s\n' "${xray_removed_types[@]}" | jq -Rn '[inputs]')
+    if ! write_xray_removal_config "$XRAY_HOME/config.json" "$xray_config" \
+      "$xray_types_json" \
       || ! "$XRAY_HOME/xray" run -test -config "$xray_config" \
       || ! install -m 0600 "$XRAY_HOME/config.json" "$xray_backup" \
       || ! install -m 0600 "$xray_config" "$XRAY_HOME/config.json"; then
@@ -2794,7 +2844,6 @@ remove_acme_certificate() {
       [[ "$timer_was_enabled" == "0" ]] || systemctl enable --now "$ACME_TIMER" || true
       return 1
     fi
-    ws_removed=1
   fi
 
   rm -f "$ACME_TLS_CERT" "$ACME_TLS_KEY" "$TLS_DOMAIN_FILE" "$ACME_CF_TOKEN_FILE"
@@ -2805,8 +2854,10 @@ remove_acme_certificate() {
     done
     refresh_sing_box_client_info
   fi
-  if [[ "$ws_removed" == "1" ]]; then
-    rm -f "$XRAY_HOME/client-ws.txt"
+  if ((${#xray_removed_types[@]})); then
+    for type in "${xray_removed_types[@]}"; do
+      rm -f "$XRAY_HOME/client-${type}.txt" "$XRAY_HOME/client-${type}.enc"
+    done
     refresh_xray_client_info
   fi
   info 'ACME 证书及依赖此证书的节点已移除'
@@ -3283,11 +3334,11 @@ show_xray_cli_help() {
   cat <<'EOF'
 用法：
   rb xray list
-  rb xray add <xhttp|tcp|cdn|tunnel> [选项]
+  rb xray add <xhttp|xhttp-h3|tcp|cdn|tunnel> [选项]
 
 选项：
   --port <端口>                  省略时随机生成
-  --domain <完整域名>           CDN 和固定 Tunnel 的 TLS SNI / WebSocket Host
+  --domain <完整域名>           XHTTP-H3、CDN 和固定 Tunnel 的服务域名
   --address <IP或域名>          优选连接地址，省略时使用服务器域名
   --warp <direct|both|warp>      替换指定出站并保留另一出站；both 替换两者
   --sni <域名>                  REALITY 伪装域名，省略时按地区自动选择
@@ -3296,6 +3347,7 @@ show_xray_cli_help() {
   -h, --help                    显示帮助
 
 REALITY 内置伪装域名：新加坡 mirror.sg.gs，美国 www.stanford.edu，其他 www.kernel.org
+XHTTP-H3 直连需要有效的 ACME 证书、DNS only 域名和 UDP 端口放行，不自动回退 H2。
 EOF
 }
 
@@ -3352,6 +3404,12 @@ parse_xray_add_options() {
       || { xray_cli_error '路径格式错误。'; return; }
   }
   case "$XRAY_CLI_TYPE" in
+    xhttp-h3)
+      [[ -z "$XRAY_CLI_SNI" && -z "$NODE_TUNNEL_TOKEN" ]] \
+        || { xray_cli_error 'XHTTP-H3 不支持 --sni 或 Tunnel Token。'; return; }
+      valid_domain "$NODE_SERVER_NAME" \
+        || { xray_cli_error 'XHTTP-H3 必须通过 --domain 指定证书覆盖的完整域名。'; return; }
+      ;;
     xhttp)
       [[ -z "$NODE_SERVER_NAME" && -z "$NODE_TUNNEL_TOKEN" ]] \
         || { xray_cli_error 'XHTTP 不支持 --domain 或 Tunnel Token。'; return; }
@@ -3415,7 +3473,7 @@ run_xray_command() {
       XRAY_CLI_TYPE=$1
       shift
       case "$XRAY_CLI_TYPE" in
-        xhttp | tcp) NODE_TYPE=$XRAY_CLI_TYPE ;;
+        xhttp | xhttp-h3 | tcp) NODE_TYPE=$XRAY_CLI_TYPE ;;
         cdn) NODE_TYPE="ws" ;;
         tunnel) NODE_TYPE="ws-tunnel" ;;
         *) xray_cli_error "不支持的 Xray 节点类型：$XRAY_CLI_TYPE"; return ;;
@@ -3830,4 +3888,6 @@ run_command() {
   esac
 }
 
-run_command "$@"
+if [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
+  run_command "$@"
+fi

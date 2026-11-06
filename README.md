@@ -18,6 +18,20 @@ bash <(curl -Ls https://raw.githubusercontent.com/linct96/rainbow/main/rainbow.s
 rb
 ```
 
+## Xray CLI
+
+```bash
+rb xray list
+rb xray add xhttp                  # VLESS + REALITY + XHTTP
+rb xray add xhttp-h3 --domain h3.example.com --port 443
+rb xray add xhttp-h3 --domain h3.example.com --address 1.2.3.4 --warp both
+```
+
+`xhttp-h3` 为独立的 `VLESS + XHTTP + TLS + H3` 直连类型，不影响原有 REALITY 节点。
+支持 `--port`、`--domain`、`--address`、`--path` 和 `--warp direct|both|warp`；
+`--domain` 必填，端口和路径省略时随机生成，连接地址默认使用该域名。
+与其他 Xray 类型一样，替换单个出站会复用已有入口；`--warp both` 才会重建入口及两条链接。
+
 ## sing-box CLI
 
 ```bash
@@ -107,9 +121,22 @@ Zone / DNS / Edit
 ~/rainbow/tls/acme/key.pem
 ```
 
-Token 保存在 `~/rainbow/acme/cf-token`，文件权限为 `0600`。`rainbow-acme.timer` 每天检查续期，只有证书发生变化时才会重启 sing-box。
+Token 保存在 `~/rainbow/acme/cf-token`，文件权限为 `0600`。`rainbow-acme.timer` 每天检查续期，只有证书发生变化时才会重启引用该证书的 sing-box / Xray 服务。
 
 TUIC、AnyTLS、Hysteria2 使用的 A、AAAA 或 CNAME 记录应在 Cloudflare 中设置为 `DNS only`。
+
+## VLESS + XHTTP + TLS + H3
+
+Xray 节点菜单第 `5` 项可创建直连 H3 节点，无需安装 Nginx/Caddy。
+
+- 必须先通过证书管理配置有效的 ACME 证书，不回退到自签证书。TLS 域名必须被证书覆盖，菜单默认使用 `h3.<证书根域名>`。
+- 域名的 A / AAAA 记录指向服务器；Cloudflare 请设置为 **DNS only（关闭小黄云）**。也可指定服务器 IP 作为连接地址，TLS SNI 仍使用证书域名。
+- 服务端仅监听所选 **UDP** 端口，两端均使用 `alpn=h3`；请自行在服务器防火墙和云安全组放行该 UDP 端口。脚本不会自动修改防火墙。
+- 客户端必须支持 XHTTP + H3（推荐新版 Xray 内核），分享链接包含 `security=tls`、`type=xhttp`、`alpn=h3` 和路径。UDP 被封锁时不会自动回退 H2。
+- 支持直出 / WARP、节点查看、端口编辑和卸载；移除 ACME 证书会同时删除依赖该证书的 H3 节点及分享链接。
+
+这是 **客户端到 Xray 全程 H3** 的直连方案，不是 CDN H3 接入后以 H2 回源。
+[Xray 官方说明](https://github.com/XTLS/Xray-core/discussions/4113)支持直接监听 H3，但更推荐使用 Nginx/Caddy 反代以减少指纹特征；此版本不引入反代。
 
 ## VLESS + WebSocket + Cloudflare CDN
 
@@ -199,4 +226,11 @@ rb sing-box add tuic --port 10190 \
 && rb sing-box add anytls --port 10191 \
 && rb sing-box add hysteria2 --port 10192 \
 && rb sing-box list
+```
+
+## 本地检查
+
+```bash
+bash -n rainbow.sh
+shellcheck -x rainbow.sh
 ```
