@@ -137,13 +137,16 @@ expect_absent "$tmp/protocol-options" '\[已搭建\]'
 
 printf '==> 首次引导、批量搭建与分享\n'
 PUBLIC_IPV4='198.51.100.10'
-protocols='raw;xhttp;xhttp-h2;xhttp-h3;ws;tunnel-quick;tunnel-named;tuic;anytls;hysteria2'
+protocols='raw;xhttp;h2;h3;ws;tunnel-quick;tunnel-named;tuic;anytls;hysteria2'
 printf '%s\n' "$protocols" > "$tmp/choose"
 printf '%s\n' ' jp ' '__ACCEPT_DEFAULT__' '' ' jp-ws ' '  ' '' ' jp-tunnel.example.com ' ' test-token ' '' > "$tmp/input"
 onboarding_wizard </dev/null > "$tmp/deployed"
 assert_eq jp "$(node_host_prefix)" "首次引导保存节点前缀"
 assert_eq 'test-token' "$(<"$CF_NAMED_TOKEN")" "固定隧道 Token 去除首尾空白"
 assert_eq '10' "$(nodes_read | jq length)" "部署十种当前协议"
+assert_eq '["h2","h3"]' "$(nodes_read | jq -c '[.h2.type, .h3.type]')" "使用新节点内部标识"
+assert_eq $'tcp\nudp' "$(node_proto h2; node_proto h3)" "H2/H3 保留 TCP/UDP 端口行为"
+
 assert_eq 3 "$(wc -l < "$tmp/enc-prompts" | tr -d ' ')" "仅三种 WS 节点询问 VLESS ENC"
 for title in 'VLESS WS TLS' 'VLESS WS 临时隧道' 'VLESS WS 固定隧道'; do
   expect_link "$tmp/enc-prompts" "^--default=false ${title} 是否启用 VLESS ENC"
@@ -151,7 +154,7 @@ done
 assert_eq true "$(nodes_read | jq '[.[] | select(.core == "xray")] | all(.decryption == "none" and .encryption == "none")')" \
   "VLESS ENC 默认关闭"
 deploy_protocol_options > "$tmp/protocol-options"
-assert_eq $'anytls\nhysteria2\nraw\ntuic\ntunnel-named\ntunnel-quick\nws\nxhttp\nxhttp-h2\nxhttp-h3' \
+assert_eq $'anytls\nh2\nh3\nhysteria2\nraw\ntuic\ntunnel-named\ntunnel-quick\nws\nxhttp' \
   "$(awk '{print $1}' "$tmp/protocol-options")" "有 ACME 证书时按 key 排序"
 assert_eq 10 "$(grep -Fc '|  [已搭建] ' "$tmp/protocol-options")" "已搭建标记位于协议名前"
 expect_link "$tmp/protocol-options" '^anytls +\|  \[已搭建\] AnyTLS（轻量化直连）$'
@@ -165,7 +168,7 @@ expect_link "$tmp/deployed" '回源规则：Origin Rule 匹配 Hostname 等于 j
 expect_link "$tmp/deployed" 'Origin Rule.*jp-xhttp\.example\.com.*目标端口改写为 [0-9]+'
 expect_link "$tmp/deployed" '^vless://[^@]+@jp-xhttp\.example\.com:443\?[^#]*sni=jp-xhttp\.example\.com[^#]*alpn=h2&type=xhttp&host=jp-xhttp\.example\.com'
 assert_eq '[true,443,"jp-xhttp.example.com","",false]' \
-  "$(nodes_read | jq -c '.["xhttp-h2"] | [.cf_cdn, .client_port, .sni, .preferred_address, has("preferred_port")]')" \
+  "$(nodes_read | jq -c '.["h2"] | [.cf_cdn, .client_port, .sni, .preferred_address, has("preferred_port")]')" \
   "留空优选地址使用业务域名和默认 443"
 expect_absent "$tmp/prompt-order" 'unexpected CDN prompt'
 assert_eq $'  IP-H2\n  CDN-H2\n  CDN-H3' "$(grep -E '^  (IP-H2|CDN-H[23])$' "$tmp/deployed")" "三条分享链接标题"
@@ -183,7 +186,7 @@ expect_link "$tmp/links" '^vless://[^@]+@fresh\.trycloudflare\.com:443\?.*#jp-TU
 
 printf '==> 节点摘要统一显示源站监听端口\n'
 summary_nodes=$(nodes_read)
-for key in xhttp-h2 ws tunnel-quick tunnel-named tuic; do
+for key in h2 ws tunnel-quick tunnel-named tuic; do
   summary_node=$(jq -c --arg key "$key" '.[$key]' <<<"$summary_nodes")
   summary_port=$(jq -r '.port' <<<"$summary_node")
   assert_eq "$(node_type_title "$key")  [端口: $summary_port | 出站: 直出]" \
@@ -219,21 +222,21 @@ expect_absent "$tmp/edited_ws_path" 'Origin Rule|DNS|优选地址'
 
 printf '==> 编辑 XHTTP H2 的 CDN 参数与服务域名\n'
 : > "$tmp/menu-options"
-printf '%s\n' 'xhttp-h2' '服务端口' '2083' '监听端口' '服务域名' '保存并应用' > "$tmp/choose"
+printf '%s\n' 'h2' '服务端口' '2083' '监听端口' '服务域名' '保存并应用' > "$tmp/choose"
 printf '%s\n' '55002' 'cf.best.com' > "$tmp/input"
 manage_edit_node </dev/null > "$tmp/edited_h2_cf"
-assert_eq '[true,55002,2083,false]' "$(nodes_read | jq -c '.["xhttp-h2"] | [.cf_cdn, .port, .client_port, has("address")]')" "编辑后保留 XHTTP H2 CDN 模式"
+assert_eq '[true,55002,2083,false]' "$(nodes_read | jq -c '.["h2"] | [.cf_cdn, .port, .client_port, has("address")]')" "编辑后保留 XHTTP H2 CDN 模式"
 expect_link "$tmp/edited_h2_cf" '^vless://[^@]+@cf\.best\.com:443\?[^#]*sni=jp-xhttp\.example\.com[^#]*alpn=h2&type=xhttp&host=jp-xhttp\.example\.com'
 expect_link "$tmp/edited_h2_cf" 'Origin Rule.*jp-xhttp\.example\.com.*55002'
 
 before_restarts=$(<"$tmp/restarts")
-printf '%s\n' 'xhttp-h2' '服务域名' '保存并应用' > "$tmp/choose"
+printf '%s\n' 'h2' '服务域名' '保存并应用' > "$tmp/choose"
 printf '%s\n' '2001:db8::a' > "$tmp/input"
 manage_edit_node </dev/null > "$tmp/edited_h2_address"
-assert_eq '["2001:db8::a","jp-xhttp.example.com"]' "$(nodes_read | jq -c '.["xhttp-h2"] | [.preferred_address, .sni]')" "编辑服务域名不改 SNI"
+assert_eq '["2001:db8::a","jp-xhttp.example.com"]' "$(nodes_read | jq -c '.["h2"] | [.preferred_address, .sni]')" "编辑服务域名不改 SNI"
 expect_link "$tmp/edited_h2_address" '^vless://[^@]+@\[2001:db8::a\]:443\?[^#]*sni=jp-xhttp\.example\.com[^#]*host=jp-xhttp\.example\.com'
 assert_eq "$before_restarts" "$(<"$tmp/restarts")" "仅修改 H2 服务域名不重启"
-printf '%s\n' 'xhttp-h2' '服务域名' '保存并应用' > "$tmp/choose"
+printf '%s\n' 'h2' '服务域名' '保存并应用' > "$tmp/choose"
 printf '%s\n' '' > "$tmp/input"
 manage_edit_node </dev/null > "$tmp/cleared_h2_address"
 expect_link "$tmp/cleared_h2_address" '^vless://[^@]+@jp-xhttp\.example\.com:2083\?[^#]*host=jp-xhttp\.example\.com'
@@ -245,38 +248,38 @@ assert_eq '服务端口' "$(awk '/^服务域名 +:/ {getline; print $1; exit}' "
 expect_absent "$tmp/menu-options" '^客户端 CF 端口 +:|默认域名|优选域名|业务域名|TLS 域名'
 
 printf '==> 已有直连 H2 保持直连且不显示 CDN 开关\n'
-legacy_nodes=$(nodes_read | jq -c '.["xhttp-h2"] |= (.cf_cdn = false | .address = "198.51.100.10" | del(.preferred_address, .preferred_port))')
+legacy_nodes=$(nodes_read | jq -c '.["h2"] |= (.cf_cdn = false | .address = "198.51.100.10" | del(.preferred_address, .preferred_port))')
 nodes_write "$legacy_nodes"
 : > "$tmp/menu-options"
-printf '%s\n' 'xhttp-h2' 'XHTTP 路径' '保存并应用' > "$tmp/choose"
+printf '%s\n' 'h2' 'XHTTP 路径' '保存并应用' > "$tmp/choose"
 printf '%s\n' '/legacy' > "$tmp/input"
 manage_edit_node </dev/null > "$tmp/edited_h2_direct"
-assert_eq '[false,"198.51.100.10",55002,"/legacy"]' "$(nodes_read | jq -c '.["xhttp-h2"] | [.cf_cdn, .address, .port, .path]')" "保持已有直连 H2 模式"
+assert_eq '[false,"198.51.100.10",55002,"/legacy"]' "$(nodes_read | jq -c '.["h2"] | [.cf_cdn, .address, .port, .path]')" "保持已有直连 H2 模式"
 expect_link "$tmp/edited_h2_direct" '^vless://[^@]+@198\.51\.100\.10:55002\?[^#]*sni=jp-xhttp\.example\.com&alpn=h2&type=xhttp&path='
 assert_eq 1 "$(grep -c '^vless://' "$tmp/edited_h2_direct")" "已有直连 H2 仅导出一条链接"
 expect_absent "$tmp/menu-options" '^Cloudflare CDN +:|^(客户端 CF 端口|服务端口) +:'
 
 printf '==> 直接以 Cloudflare CDN 模式搭建 XHTTP H2\n'
-printf '%s\n' 'xhttp-h2' > "$tmp/choose"
+printf '%s\n' 'h2' > "$tmp/choose"
 printf '%s\n' 'jp-xhttp-cf' 'cf.example.org' '8443' > "$tmp/input"
 deploy_nodes_interactive </dev/null > "$tmp/deployed_h2_cf"
 assert_eq '[true,443,"jp-xhttp-cf.example.com","cf.example.org",false]' \
-  "$(nodes_read | jq -c '.["xhttp-h2"] | [.cf_cdn, .client_port, .sni, .preferred_address, has("address")]')" \
+  "$(nodes_read | jq -c '.["h2"] | [.cf_cdn, .client_port, .sni, .preferred_address, has("address")]')" \
   "直接部署 XHTTP H2 CF CDN 节点"
 expect_link "$tmp/deployed_h2_cf" '^vless://[^@]+@cf\.example\.org:8443\?[^#]*sni=jp-xhttp-cf\.example\.com[^#]*host=jp-xhttp-cf\.example\.com'
 expect_link "$tmp/deployed_h2_cf" 'DNS 解析：jp-xhttp-cf\.example\.com.*HTTP/2 to Origin'
 assert_eq 3 "$(grep -c '^vless://' "$tmp/deployed_h2_cf")" "同一 H2 入站导出三条链接"
 expect_link "$tmp/deployed_h2_cf" '^vless://[^@]+@cf\.example\.org:8443\?[^#]*sni=jp-xhttp-cf\.example\.com[^#]*alpn=h3&type=xhttp&host=jp-xhttp-cf\.example\.com[^#]*mode=packet-up#jp-CDN-H3$'
-assert_eq '["h2"]' "$(jq -c '.inbounds[] | select(.tag == "rainbow-xhttp-h2") | .streamSettings.tlsSettings.alpn' "$XRAY_CONFIG")" "H3 链接不增加或改变源站 H2 入站"
-new_h2=$(nodes_read | jq -c '.["xhttp-h2"]')
-PUBLIC_IPV4="" PUBLIC_IPV6=2001:db8::1 render_node_links xhttp-h2 "$new_h2" > "$tmp/ipv6_h2"
+assert_eq '["h2"]' "$(jq -c '.inbounds[] | select(.tag == "rainbow-h2") | .streamSettings.tlsSettings.alpn' "$XRAY_CONFIG")" "H3 链接不增加或改变源站 H2 入站"
+new_h2=$(nodes_read | jq -c '.["h2"]')
+PUBLIC_IPV4="" PUBLIC_IPV6=2001:db8::1 render_node_links h2 "$new_h2" > "$tmp/ipv6_h2"
 expect_link "$tmp/ipv6_h2" '^vless://[^@]+@\[2001:db8::1\]:[0-9]+\?.*#jp-IP-H2$'
-PUBLIC_IPV4="" PUBLIC_IPV6="" render_node_links xhttp-h2 "$new_h2" > "$tmp/no_ip_h2"
+PUBLIC_IPV4="" PUBLIC_IPV6="" render_node_links h2 "$new_h2" > "$tmp/no_ip_h2"
 expect_absent "$tmp/no_ip_h2" 'IP-H2'
 assert_eq 2 "$(grep -c '^vless://' "$tmp/no_ip_h2")" "无公网 IP 时保留两条 CDN 链接"
 
 before_restarts=$(<"$tmp/restarts")
-printf '%s\n' 'xhttp-h2' '服务端口' '保存并应用' > "$tmp/choose"
+printf '%s\n' 'h2' '服务端口' '保存并应用' > "$tmp/choose"
 printf '%s\n' '' > "$tmp/input"
 manage_edit_node </dev/null > "$tmp/edited_h2_pref"
 expect_link "$tmp/edited_h2_pref" '^vless://[^@]+@cf\.example\.org:443\?'
