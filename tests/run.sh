@@ -168,8 +168,10 @@ assert_eq '[true,443,"jp-xhttp.example.com","",false]' \
   "$(nodes_read | jq -c '.["xhttp-h2"] | [.cf_cdn, .client_port, .sni, .preferred_address, has("preferred_port")]')" \
   "留空优选地址使用业务域名和默认 443"
 expect_absent "$tmp/prompt-order" 'unexpected CDN prompt'
-expect_link "$tmp/deployed" '^vless://[^@]+@jp-xhttp\.example\.com:443\?[^#]*sni=jp-xhttp\.example\.com[^#]*alpn=h3&type=xhttp&host=jp-xhttp\.example\.com[^#]*mode=packet-up#jp-H2-CDN-H3$'
-expect_link "$tmp/deployed" '^vless://[^@]+@198\.51\.100\.10:[0-9]+\?[^#]*sni=jp-xhttp\.example\.com&alpn=h2&type=xhttp[^#]*#jp-H2-DIRECT$'
+assert_eq $'  IP-H2\n  CDN-H2\n  CDN-H3' "$(grep -E '^  (IP-H2|CDN-H[23])$' "$tmp/deployed")" "三条分享链接标题"
+expect_link "$tmp/deployed" '^vless://[^@]+@jp-xhttp\.example\.com:443\?[^#]*alpn=h2&type=xhttp[^#]*#jp-CDN-H2$'
+expect_link "$tmp/deployed" '^vless://[^@]+@jp-xhttp\.example\.com:443\?[^#]*sni=jp-xhttp\.example\.com[^#]*alpn=h3&type=xhttp&host=jp-xhttp\.example\.com[^#]*mode=packet-up#jp-CDN-H3$'
+expect_link "$tmp/deployed" '^vless://[^@]+@198\.51\.100\.10:[0-9]+\?[^#]*sni=jp-xhttp\.example\.com&alpn=h2&type=xhttp[^#]*#jp-IP-H2$'
 
 expect_link "$tmp/deployed" '隧道路由：Cloudflare Zero Trust Published Application 配置 jp-tunnel\.example\.com -> http://127\.0\.0\.1:[0-9]+'
 show_all_nodes > "$tmp/links"
@@ -178,6 +180,15 @@ expect_link "$tmp/links" '^vless://[^?]+\?[^#]*&type=tcp&headerType=none#jp-RAW$
 expect_link "$tmp/links" '^vless://[^@]+@jp-ws\.example\.com:443\?.*#jp-WS$'
 expect_link "$tmp/links" '^vless://[^@]+@jp-tunnel\.example\.com:443\?.*#jp-TUNNEL$'
 expect_link "$tmp/links" '^vless://[^@]+@fresh\.trycloudflare\.com:443\?.*#jp-TUNNEL$'
+
+printf '==> 节点摘要统一显示源站监听端口\n'
+summary_nodes=$(nodes_read)
+for key in xhttp-h2 ws tunnel-quick tunnel-named tuic; do
+  summary_node=$(jq -c --arg key "$key" '.[$key]' <<<"$summary_nodes")
+  summary_port=$(jq -r '.port' <<<"$summary_node")
+  assert_eq "$(node_type_title "$key")  [端口: $summary_port | 出站: 直出]" \
+    "$(node_summary_line "$key" "$summary_node")" "统一 $key 摘要"
+done
 
 printf '==> 编辑 WS 并保存（验证回源与优选提示）\n'
 printf '%s\n' 'ws' '服务端口' '2053' '监听端口' '服务域名' '保存并应用' > "$tmp/choose"
@@ -255,13 +266,13 @@ assert_eq '[true,443,"jp-xhttp-cf.example.com","cf.example.org",false]' \
 expect_link "$tmp/deployed_h2_cf" '^vless://[^@]+@cf\.example\.org:8443\?[^#]*sni=jp-xhttp-cf\.example\.com[^#]*host=jp-xhttp-cf\.example\.com'
 expect_link "$tmp/deployed_h2_cf" 'DNS 解析：jp-xhttp-cf\.example\.com.*HTTP/2 to Origin'
 assert_eq 3 "$(grep -c '^vless://' "$tmp/deployed_h2_cf")" "同一 H2 入站导出三条链接"
-expect_link "$tmp/deployed_h2_cf" '^vless://[^@]+@cf\.example\.org:8443\?[^#]*sni=jp-xhttp-cf\.example\.com[^#]*alpn=h3&type=xhttp&host=jp-xhttp-cf\.example\.com[^#]*mode=packet-up#jp-H2-CDN-H3$'
+expect_link "$tmp/deployed_h2_cf" '^vless://[^@]+@cf\.example\.org:8443\?[^#]*sni=jp-xhttp-cf\.example\.com[^#]*alpn=h3&type=xhttp&host=jp-xhttp-cf\.example\.com[^#]*mode=packet-up#jp-CDN-H3$'
 assert_eq '["h2"]' "$(jq -c '.inbounds[] | select(.tag == "rainbow-xhttp-h2") | .streamSettings.tlsSettings.alpn' "$XRAY_CONFIG")" "H3 链接不增加或改变源站 H2 入站"
 new_h2=$(nodes_read | jq -c '.["xhttp-h2"]')
 PUBLIC_IPV4="" PUBLIC_IPV6=2001:db8::1 render_node_links xhttp-h2 "$new_h2" > "$tmp/ipv6_h2"
-expect_link "$tmp/ipv6_h2" '^vless://[^@]+@\[2001:db8::1\]:[0-9]+\?.*#jp-H2-DIRECT$'
+expect_link "$tmp/ipv6_h2" '^vless://[^@]+@\[2001:db8::1\]:[0-9]+\?.*#jp-IP-H2$'
 PUBLIC_IPV4="" PUBLIC_IPV6="" render_node_links xhttp-h2 "$new_h2" > "$tmp/no_ip_h2"
-expect_absent "$tmp/no_ip_h2" 'H2-DIRECT'
+expect_absent "$tmp/no_ip_h2" 'IP-H2'
 assert_eq 2 "$(grep -c '^vless://' "$tmp/no_ip_h2")" "无公网 IP 时保留两条 CDN 链接"
 
 before_restarts=$(<"$tmp/restarts")
