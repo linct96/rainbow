@@ -2099,31 +2099,30 @@ uninstall_rainbow() {
 # ==============================================================================
 
 deploy_protocol_options() {
-  local nodes_json line key
+  local nodes_json key label
   nodes_json=$(nodes_read)
-  while IFS= read -r line; do
-    [[ -n "$line" ]] || continue
-    key=$(awk '{print $1}' <<<"$line")
+  while IFS=$'\t' read -r key label; do
+    [[ -n "$key" ]] || continue
     if jq -e --arg k "$key" 'has($k)' <<<"$nodes_json" >/dev/null 2>&1; then
-      line=${line/"|  "/"|  [已搭建] "}
+      label="[已搭建] $label"
     fi
-    printf '%s\n' "$line"
+    printf '%-13s |  %s\n' "$key" "$label"
   done < <(
-    printf '%s\n' \
-      "raw           |  $(node_type_title raw)（推荐直连，免域名）" \
-      "xhttp         |  $(node_type_title xhttp)（推荐直连，免域名）" \
-      "hysteria2     |  Hysteria2（高速 UDP，抗弱网）" \
-      "tuic          |  TUIC（QUIC 高速直连）" \
-      "anytls        |  AnyTLS（轻量化直连）"
+    printf '%s\t%s\n' \
+      raw          "$(node_type_title raw)（推荐直连，免域名）" \
+      xhttp        "$(node_type_title xhttp)（推荐直连，免域名）" \
+      hysteria2    "Hysteria2（高速 UDP，抗弱网）" \
+      tuic         "TUIC（QUIC 高速直连）" \
+      anytls       "AnyTLS（轻量化直连）"
     if has_valid_acme; then
-      printf '%s\n' \
-        "xhttp-tls      |  $(node_type_title xhttp-tls)（TLS / CF CDN，需 TCP 放行）" \
-        "xhttp-h3      |  $(node_type_title xhttp-h3)（直连 QUIC，需 UDP 放行）" \
-        "ws            |  VLESS WS TLS（套盾防封）"
+      printf '%s\t%s\n' \
+        xhttp-tls  "$(node_type_title xhttp-tls)（TLS / CF CDN，需 TCP 放行）" \
+        xhttp-h3   "$(node_type_title xhttp-h3)（直连 QUIC，需 UDP 放行）" \
+        ws         "VLESS WS TLS（套盾防封）"
     fi
-    printf '%s\n' \
-      "tunnel-quick  |  Cloudflare 临时隧道（免域名穿透，测试用）" \
-      "tunnel-named  |  Cloudflare 固定隧道（自有域名穿透）"
+    printf '%s\t%s\n' \
+      tunnel-quick "Cloudflare 临时隧道（免域名穿透，测试用）" \
+      tunnel-named "Cloudflare 固定隧道（自有域名穿透）"
   ) | LC_ALL=C sort -k1,1
 }
 

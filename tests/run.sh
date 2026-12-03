@@ -134,6 +134,7 @@ deploy_protocol_options > "$tmp/protocol-options"
 assert_eq $'anytls\nhysteria2\nraw\ntuic\ntunnel-named\ntunnel-quick\nxhttp' \
   "$(awk '{print $1}' "$tmp/protocol-options")" "无 ACME 证书时按 key 排序"
 expect_absent "$tmp/protocol-options" '\[已搭建\]'
+assert_eq 15 "$(awk '{print index($0, "|")}' "$tmp/protocol-options" | sort -u)" "无证书时分隔符统一位于第 15 列"
 
 printf '==> 首次引导、批量搭建与分享\n'
 PUBLIC_IPV4='198.51.100.10'
@@ -156,6 +157,8 @@ deploy_protocol_options > "$tmp/protocol-options"
 assert_eq $'anytls\nhysteria2\nraw\ntuic\ntunnel-named\ntunnel-quick\nws\nxhttp\nxhttp-h3\nxhttp-tls' \
   "$(awk '{print $1}' "$tmp/protocol-options")" "有 ACME 证书时按 key 排序"
 assert_eq 10 "$(grep -Fc '|  [已搭建] ' "$tmp/protocol-options")" "已搭建标记位于协议名前"
+assert_eq 15 "$(awk '{print index($0, "|")}' "$tmp/protocol-options" | sort -u)" "有证书时分隔符统一位于第 15 列"
+
 expect_link "$tmp/protocol-options" '^anytls +\|  \[已搭建\] AnyTLS（轻量化直连）$'
 assert_eq '7' "$(jq '.inbounds | length' "$XRAY_CONFIG")" "Xray 入站"
 assert_eq '["anytls","hysteria2","tuic"]' "$(jq -c '[.inbounds[].type] | sort' "$SING_BOX_CONFIG")" "sing-box 入站"
