@@ -61,7 +61,7 @@ nodes_write "$(jq -n --arg pin "$hy2_pin" '{
     private_key: "priv2", public_key: "pub2", short_id: "deadbeef"
   },
   "xhttp-h3": {
-    core: "xray", type: "xhttp-h3", port: 20003, address: "h3.example.com", warp: false,
+    core: "xray", type: "xhttp-h3", port: 20003, address: "1.2.3.4", warp: false,
     uuid: "33333333-3333-3333-3333-333333333333", sni: "h3.example.com", path: "/h3path"
   },
   "ws": {
@@ -124,6 +124,10 @@ assert_eq "$SELF_CERT" \
 uri_xhttp=$(render_node_uri xhttp "$(nodes_read | jq -c '.xhttp')")
 [[ "$uri_xhttp" == vless://22222222-2222-2222-2222-222222222222@\[2001:db8::1\]:20002*security=reality*WARP ]] \
   || { echo "XHTTP IPv6+WARP 链接格式异常: $uri_xhttp" >&2; exit 1; }
+
+uri_h3=$(render_node_uri xhttp-h3 "$(nodes_read | jq -c '.["xhttp-h3"]')")
+[[ "$uri_h3" == vless://33333333-3333-3333-3333-333333333333@1.2.3.4:20003\?encryption=none\&security=tls\&sni=h3.example.com\&alpn=h3\&type=xhttp\&path=%2Fh3path\&mode=auto#* ]] \
+  || { echo "XHTTP H3 IP 直连链接格式异常: $uri_h3" >&2; exit 1; }
 
 uri_ws=$(render_node_uri ws "$(nodes_read | jq -c '.ws')")
 [[ "$uri_ws" == vless://44444444-4444-4444-4444-444444444444@cdn.cf.example:2053*sni=cdn.example.com* ]] \
@@ -378,7 +382,7 @@ case "${1:-}" in
 esac
 EOF
 chmod +x "$BIN_DIR/gum"
-detect_public_ipv4() { printf '1.2.3.4\n'; }
+PUBLIC_IPV4="1.2.3.4"
 detect_reality_sni() { printf 'www.kernel.org\n'; }
 deploy_nodes_interactive >/dev/null 2>&1
 assert_eq "{}" "$(nodes_read | jq -c .)" "多选部署中途取消后 nodes.json 不应残留未部署的 tcp 记录"
@@ -421,5 +425,299 @@ touch "$MOCK_STATE/restart_fail_once_${XRAY_SERVICE}"
 if acme_renew >/dev/null 2>&1; then
   echo "续期后服务重启失败时 acme_renew 不应返回成功" >&2; exit 1
 fi
+rm -f "$MOCK_STATE/restart_fail_once_${XRAY_SERVICE}"
+
+# 4.9 单独部署 XHTTP-H3：默认连接地址应为公网 IP，SNI 保持 ACME 子域名；手动填域名时提示确认 DNS 解析
+is_ip_address "1.2.3.4" || { echo "IPv4 应识别为 IP 地址" >&2; exit 1; }
+is_ip_address "2001:db8::1" || { echo "IPv6 应识别为 IP 地址" >&2; exit 1; }
+is_ip_address "[2001:db8::1]" || { echo "带括号 IPv6 应识别为 IP 地址" >&2; exit 1; }
+if is_ip_address "edge.example.net"; then
+  echo "域名不应识别为 IP 地址" >&2; exit 1
+fi
+
+nodes_write '{}'
+cp "$SELF_CERT" "$ACME_CERT"
+cp "$SELF_KEY" "$ACME_KEY"
+printf 'example.com\n' > "$TLS_DOMAIN_FILE"
+cat > "$BIN_DIR/gum" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  style)   exit 0 ;;
+  choose)  printf 'xhttp-h3 | mock\n' ;;
+  confirm) exit 1 ;;
+  *)       exit 0 ;;
+esac
+EOF
+chmod +x "$BIN_DIR/gum"
+PUBLIC_IPV6="2001:db8::1"
+h3_ip_out=$(deploy_nodes_interactive </dev/null 2>&1)
+PUBLIC_IPV6=""
+assert_eq "1.2.3.4" "$(nodes_read | jq -r '.["xhttp-h3"].address')" "XHTTP-H3 默认连接地址应为公网 IP"
+assert_eq "h3.example.com" "$(nodes_read | jq -r '.["xhttp-h3"].sni')" "XHTTP-H3 TLS SNI 应保持 ACME 子域名"
+[[ "$h3_ip_out" == *"已默认直连 IP（1.2.3.4），无需配置 DNS 解析"* ]] \
+  || { echo "XHTTP-H3 使用 IP 时应提示直连无需 DNS 解析: $h3_ip_out" >&2; exit 1; }
+
+# 4.9b 未检测到公网 IPv4 时手动输入域名，提示应改为提醒确认 DNS 解析
+nodes_write '{}'
+PUBLIC_IPV4=""
+cat > "$BIN_DIR/gum" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  style)   exit 0 ;;
+  choose)  printf 'xhttp-h3 | mock\n' ;;
+  confirm) exit 1 ;;
+  input)   printf 'edge.example.net\n' ;;
+  *)       exit 0 ;;
+esac
+EOF
+chmod +x "$BIN_DIR/gum"
+h3_dom_out=$(deploy_nodes_interactive </dev/null 2>&1)
+PUBLIC_IPV4="1.2.3.4"
+assert_eq "edge.example.net" "$(nodes_read | jq -r '.["xhttp-h3"].address')" "手动填域名时 XHTTP-H3 连接地址应为该域名"
+assert_eq "h3.example.com" "$(nodes_read | jq -r '.["xhttp-h3"].sni')" "手动填域名时 XHTTP-H3 TLS SNI 仍应为 ACME 子域名"
+[[ "$h3_dom_out" == *"请确认 edge.example.net 已解析到服务器 IP"* && "$h3_dom_out" != *"无需配置 DNS 解析"* ]] \
+  || { echo "XHTTP-H3 手动填域名时应提醒确认 DNS 解析: $h3_dom_out" >&2; exit 1; }
+
+# 4.10 编辑 XHTTP-H3 菜单回归测试：连接地址与 TLS 域名互不悄悄联动覆盖
+nodes_write "$(nodes_read | jq '.["xhttp-h3"].address = "1.2.3.4"')"
+cat > "$BIN_DIR/gum" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+pop_line() {
+  local f=$1 line
+  IFS= read -r line < "$f"
+  tail -n +2 "$f" > "${f}.tmp"
+  mv "${f}.tmp" "$f"
+  printf '%s\n' "$line"
+}
+case "${1:-}" in
+  style)  exit 0 ;;
+  choose) pop_line "$MOCK_STATE/gum_choose_queue" ;;
+  input)  pop_line "$MOCK_STATE/gum_input_queue" ;;
+  *)      exit 0 ;;
+esac
+EOF
+chmod +x "$BIN_DIR/gum"
+
+# 4.10a 先将连接地址改为 edge.example.com，再改 TLS 域名为 tls.example.com，连接地址应保留 edge.example.com
+printf '%s\n' \
+  "xhttp-h3  |  VLESS XHTTP H3" \
+  "连接地址         : 1.2.3.4" \
+  "TLS 域名         : h3.example.com" \
+  "保存并应用" > "$MOCK_STATE/gum_choose_queue"
+printf '%s\n' \
+  "edge.example.com" \
+  "tls.example.com" > "$MOCK_STATE/gum_input_queue"
+manage_edit_node </dev/null >/dev/null 2>&1
+assert_eq "edge.example.com" "$(nodes_read | jq -r '.["xhttp-h3"].address')" "改 TLS 域名后连接地址应保留 edge.example.com"
+assert_eq "tls.example.com" "$(nodes_read | jq -r '.["xhttp-h3"].sni')" "TLS 域名应更新为 tls.example.com"
+
+# 4.10b 当连接地址恰好等于 SNI 时，只改 TLS 域名仍不得改动连接地址
+nodes_write "$(nodes_read | jq '.["xhttp-h3"].sni = "edge.example.com"')"
+printf '%s\n' \
+  "xhttp-h3  |  VLESS XHTTP H3" \
+  "TLS 域名         : edge.example.com" \
+  "保存并应用" > "$MOCK_STATE/gum_choose_queue"
+printf '%s\n' \
+  "cert.example.com" > "$MOCK_STATE/gum_input_queue"
+manage_edit_node </dev/null >/dev/null 2>&1
+assert_eq "edge.example.com" "$(nodes_read | jq -r '.["xhttp-h3"].address')" "地址恰好等于 SNI 时改 TLS 域名不得改动连接地址"
+assert_eq "cert.example.com" "$(nodes_read | jq -r '.["xhttp-h3"].sni')" "TLS 域名应更新为 cert.example.com"
+
+# 4.10c 再将连接地址改为另一 ACME 子域名 edge2.example.com，不得悄悄覆盖已设定的 TLS 域名
+printf '%s\n' \
+  "xhttp-h3  |  VLESS XHTTP H3" \
+  "连接地址         : edge.example.com" \
+  "保存并应用" > "$MOCK_STATE/gum_choose_queue"
+printf '%s\n' \
+  "edge2.example.com" > "$MOCK_STATE/gum_input_queue"
+manage_edit_node </dev/null >/dev/null 2>&1
+assert_eq "edge2.example.com" "$(nodes_read | jq -r '.["xhttp-h3"].address')" "连接地址应更新为 edge2.example.com"
+assert_eq "cert.example.com" "$(nodes_read | jq -r '.["xhttp-h3"].sni')" "改连接地址不得悄悄覆盖已设定的 TLS 域名"
+
+# 4.11 地址格式校验：IPv4 / IPv6 / 方括号 / 域名 / 纯数字点分串
+for v in "0.0.0.0" "1.2.3.4" "255.255.255.255"; do
+  valid_ipv4 "$v" || { echo "合法 IPv4 应通过校验: $v" >&2; exit 1; }
+  valid_address "$v" || { echo "合法 IPv4 应通过 valid_address: $v" >&2; exit 1; }
+done
+for v in "256.0.0.1" "01.2.3.4" "00.0.0.0" "1.2.3" "1.2.3.4.5" "1.2.3.4:443" "[1.2.3.4]" ""; do
+  if valid_ipv4 "$v"; then
+    echo "非法 IPv4 不应通过 valid_ipv4: $v" >&2; exit 1
+  fi
+  if valid_address "$v"; then
+    echo "非法 IPv4/纯数字点分串不应通过 valid_address: $v" >&2; exit 1
+  fi
+done
+
+for v in "::" "::1" "1::" "2001:db8::1" "[2001:db8::1]" "[::1]" \
+  "1:2:3:4:5:6:7:8" "1:2:3:4:5:6::8" "1:2:3:4:5:6:7::" \
+  "::192.0.2.1" "::ffff:192.0.2.1" "[::ffff:192.0.2.1]" \
+  "64:ff9b::192.0.2.1" "0:0:0:0:0:ffff:192.0.2.1" "1:2:3:4:5::192.0.2.1"; do
+  valid_ipv6 "$v" || { echo "合法 IPv6 应通过校验: $v" >&2; exit 1; }
+  valid_address "$v" || { echo "合法 IPv6 应通过 valid_address: $v" >&2; exit 1; }
+done
+for v in "2001:db8:1" "[2001:db8:1]" "[2001:db8::1]:443" "[[2001:db8::1]]" \
+  "[2001:db8::1" "2001:db8::1]" "2001::db8::1" ":::" "1:::2" \
+  ":2001:db8::1" "2001:db8::1:" "1:2:3:4:5:6:7::8" "1:2:3:4:5:6:7:8:9" \
+  "1:2:3:4:5:6::192.0.2.1" "1:2:3:4:5:6:7:192.0.2.1" "192.0.2.1::" \
+  "::ffff:256.0.2.1" "::ffff:01.0.2.1" "12345::1" "fe80::1%eth0"; do
+  if valid_ipv6 "$v"; then
+    echo "非法 IPv6 不应通过 valid_ipv6: $v" >&2; exit 1
+  fi
+  if valid_address "$v"; then
+    echo "非法 IPv6 不应通过 valid_address: $v" >&2; exit 1
+  fi
+done
+
+for v in "edge.example.net" "h3.example.com" "1.2.3.4.nip.io" "xn--bcher-kva.xn--p1ai"; do
+  valid_address "$v" || { echo "合法域名应通过 valid_address: $v" >&2; exit 1; }
+done
+for v in "edge.example.net:443" "https://edge.example.net" "edge.example.net/path" "foo.123" "-a.example.com"; do
+  if valid_address "$v"; then
+    echo "非法域名不应通过 valid_address: $v" >&2; exit 1
+  fi
+done
+
+# 4.12 公网地址探测：按地址族请求，跳过请求失败或内容无效的来源
+cat > "$BIN_DIR/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+url=${!#}
+mode=$(cat "$MOCK_STATE/curl_mode")
+printf '%s %s\n' "$1" "$url" >> "$MOCK_STATE/curl_calls"
+case "$mode:$1:$url" in
+  fallback:-4:*api.ipify.org*)     printf '198.51.100.1'; exit 18 ;;
+  fallback:-4:*ipv4.icanhazip.com*) printf '198.51.\n100.2\n' ;;
+  fallback:-4:*ifconfig.me*)        printf ' 198.51.100.10\r\n' ;;
+  fallback:-6:*api6.ipify.org*)     printf '2001:db8:1\n' ;;
+  fallback:-6:*ipv6.icanhazip.com*) printf '2001:db8::10\n' ;;
+  menu:-4:*api.ipify.org*)          printf '198.51.100.10\n' ;;
+  menu:-6:*api6.ipify.org*)         printf '2001:db8::10\n' ;;
+  *)                              exit 1 ;;
+esac
+EOF
+chmod +x "$BIN_DIR/curl"
+
+printf 'fallback\n' > "$MOCK_STATE/curl_mode"
+probe_public_addresses
+assert_eq "198.51.100.10" "$PUBLIC_IPV4" "IPv4 应跳过失败响应和被换行拆断的地址"
+assert_eq "2001:db8::10" "$PUBLIC_IPV6" "IPv6 应跳过不合法地址"
+
+printf 'allbad\n' > "$MOCK_STATE/curl_mode"
+probe_public_addresses
+assert_eq "" "$PUBLIC_IPV4" "IPv4 探测失败时不得保留旧结果"
+assert_eq "" "$PUBLIC_IPV6" "IPv6 探测失败时不得保留旧结果"
+missing_out=$(gum() { printf '%s\n' "${!#}"; }; show_status_bar)
+[[ "$missing_out" == *"公网 IPv4: 未探测到"* && "$missing_out" == *"公网 IPv6: 未探测到"* ]] \
+  || { echo "主菜单应标注未探测到的地址: $missing_out" >&2; exit 1; }
+
+# 启动时探测一次，首次引导和主菜单重复绘制都使用同一份结果
+nodes_write '{}'
+printf 'menu\n' > "$MOCK_STATE/curl_mode"
+: > "$MOCK_STATE/curl_calls"
+menu_out=$(
+  require_root() { :; }
+  ensure_base_deps() { :; }
+  ensure_gum() { :; }
+  install_rb_command() { :; }
+  ui_title() { :; }
+  ui_confirm() { return 0; }
+  onboarding_wizard() { printf 'onboarding: %s %s\n' "$PUBLIC_IPV4" "$PUBLIC_IPV6"; }
+  gum() { printf '%s\n' "${!#}"; }
+  ui_choose() {
+    if [[ -f "$MOCK_STATE/menu_seen" ]]; then
+      printf '退出\n'
+    else
+      touch "$MOCK_STATE/menu_seen"
+      printf '查看所有节点\n'
+    fi
+  }
+  main_menu </dev/null
+)
+[[ "$menu_out" == *"公网 IPv4: 198.51.100.10"* && "$menu_out" == *"公网 IPv6: 2001:db8::10"* ]] \
+  || { echo "主菜单应展示探测到的两种地址: $menu_out" >&2; exit 1; }
+[[ "$menu_out" == *"onboarding: 198.51.100.10 2001:db8::10"* ]] \
+  || { echo "首次引导应复用启动时的地址: $menu_out" >&2; exit 1; }
+assert_eq "2" "$(awk 'END {print NR}' "$MOCK_STATE/curl_calls")" "多次展示菜单不应重复探测"
+: > "$MOCK_STATE/curl_calls"
+
+# 4.13 创建与编辑节点手填连接地址：非法格式提示重填，取消不保存，合法带方括号 IPv6 可保存并正确生成链接
+cat > "$BIN_DIR/gum" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+pop_line() {
+  local f=$1 line
+  IFS= read -r line < "$f"
+  tail -n +2 "$f" > "${f}.tmp"
+  mv "${f}.tmp" "$f"
+  if [[ "$line" == "__ESC__" ]]; then
+    exit 130
+  fi
+  printf '%s\n' "$line"
+}
+case "${1:-}" in
+  style)   exit 0 ;;
+  confirm) exit 1 ;;
+  choose)  pop_line "$MOCK_STATE/gum_choose_queue" ;;
+  input)
+    printf '%s\n' "$*" >> "$MOCK_STATE/gum_inputs"
+    pop_line "$MOCK_STATE/gum_input_queue"
+    ;;
+  *)       exit 0 ;;
+esac
+EOF
+chmod +x "$BIN_DIR/gum"
+
+# 4.13a 只有 IPv6 时作为可编辑建议，重填非法地址后可保存带方括号的 IPv6
+nodes_write '{}'
+PUBLIC_IPV4=""
+PUBLIC_IPV6="2001:db8::1"
+printf '%s\n' "xhttp-h3 | mock" > "$MOCK_STATE/gum_choose_queue"
+printf '%s\n' \
+  "2001:db8:1" \
+  "edge.example.net:443" \
+  "256.0.0.1" \
+  "[2001:db8::1]" > "$MOCK_STATE/gum_input_queue"
+deploy_nodes_interactive </dev/null >/dev/null 2>&1
+[[ $(head -n 1 "$MOCK_STATE/gum_inputs") == *"--value 2001:db8::1" ]] \
+  || { echo "查不到 IPv4 时应复用已探测的 IPv6 作为可编辑建议" >&2; exit 1; }
+assert_eq "[2001:db8::1]" "$(nodes_read | jq -r '.["xhttp-h3"].address')" "创建阶段应拒绝非法地址并接受带方括号 IPv6"
+uri_h3_v6=$(render_node_uri xhttp-h3 "$(nodes_read | jq -c '.["xhttp-h3"]')")
+[[ "$uri_h3_v6" == vless://*@\[2001:db8::1\]:* ]] \
+  || { echo "带方括号 IPv6 分享链接格式异常: $uri_h3_v6" >&2; exit 1; }
+
+# 4.13b 编辑阶段：输入非法地址后按 Esc 取消，原地址不得被改写
+printf '%s\n' \
+  "xhttp-h3  |  VLESS XHTTP H3" \
+  "连接地址         : [2001:db8::1]" \
+  "保存并应用" > "$MOCK_STATE/gum_choose_queue"
+printf '%s\n' \
+  "2001:db8:1" \
+  "edge.example.net:443" \
+  "__ESC__" > "$MOCK_STATE/gum_input_queue"
+manage_edit_node </dev/null >/dev/null 2>&1
+assert_eq "[2001:db8::1]" "$(nodes_read | jq -r '.["xhttp-h3"].address')" "编辑阶段输入非法地址后取消不得修改原地址"
+
+# 4.13c 编辑阶段：优选域名/IP 同样拒绝非法地址并在修正后保存
+nodes_write '{
+  "ws": {
+    "core": "xray", "type": "ws", "port": 20004, "client_port": 443,
+    "address": "cdn.example.com", "warp": false,
+    "uuid": "44444444-4444-4444-4444-444444444444", "sni": "cdn.example.com",
+    "path": "/wspath", "decryption": "none", "encryption": "none", "preferred_address": ""
+  }
+}'
+printf '%s\n' \
+  "ws  |  VLESS WS CF-CDN" \
+  "优选域名/IP      : （默认域名）" \
+  "保存并应用" > "$MOCK_STATE/gum_choose_queue"
+printf '%s\n' \
+  "edge.example.net:443" \
+  "2001:db8::1" > "$MOCK_STATE/gum_input_queue"
+manage_edit_node </dev/null >/dev/null 2>&1
+assert_eq "2001:db8::1" "$(nodes_read | jq -r '.ws.preferred_address')" "优选域名/IP 应拒绝带端口地址并接受合法 IPv6"
+assert_eq "2001:db8::1" "$(nodes_read | jq -r '.ws.address')" "优选域名/IP 更新后应同步写入 address"
+[[ ! -s "$MOCK_STATE/curl_calls" ]] \
+  || { echo "搭建与编辑不应重新探测公网地址" >&2; exit 1; }
 
 echo "==> 全部检查通过！"

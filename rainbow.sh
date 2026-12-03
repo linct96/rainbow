@@ -51,6 +51,9 @@ readonly ACME_TIMER="rainbow-acme.timer"
 
 export PATH="$BIN_DIR:$PATH"
 
+PUBLIC_IPV4=""
+PUBLIC_IPV6=""
+
 # ==============================================================================
 # UI 与基础工具
 # ==============================================================================
@@ -146,18 +149,124 @@ valid_port() {
 }
 
 valid_domain() {
-  [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]
+  local d=${1:-}
+  (( ${#d} > 0 && ${#d} <= 253 )) || return 1
+  [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]] || return 1
+  [[ ! "${d##*.}" =~ ^[0-9]+$ ]]
 }
 
-detect_public_ipv4() {
-  local ip
-  for url in "https://api.ipify.org" "https://ipv4.icanhazip.com" "https://ifconfig.me/ip"; do
-    ip=$(curl -4 --connect-timeout 4 -fsSL "$url" 2>/dev/null | tr -d '[:space:]' || true)
-    if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+valid_ipv4() {
+  local addr=${1:-}
+  [[ "$addr" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || return 1
+  (( BASH_REMATCH[1] <= 255 && BASH_REMATCH[2] <= 255 \
+    && BASH_REMATCH[3] <= 255 && BASH_REMATCH[4] <= 255 ))
+}
+
+valid_ipv6() {
+  local addr=${1:-}
+  [[ "$addr" == \[?*\] ]] && addr=${addr:1:${#addr}-2}
+  [[ "$addr" == *:* && "$addr" =~ ^[0-9A-Fa-f:.]+$ ]] || return 1
+
+  local has_double=0 left="" right=""
+  if [[ "$addr" == *::* ]]; then
+    has_double=1
+    left=${addr%%::*}
+    right=${addr#*::}
+    # :: 只能出现一次，且两侧不能以 : 开头或结尾（同时拦截 :::）
+    [[ "$right" == *::* ]] && return 1
+    [[ "$left" == :* || "$left" == *: || "$right" == :* || "$right" == *: ]] && return 1
+  else
+    [[ "$addr" == :* || "$addr" == *: ]] && return 1
+    left=$addr
+  fi
+
+  local groups=0 tail=""
+  if (( has_double )); then
+    if [[ "$right" == *.* ]]; then
+      if [[ "$right" == *:* ]]; then
+        tail=${right##*:}
+        right=${right%:*}
+      else
+        tail=$right
+        right=""
+      fi
+      valid_ipv4 "$tail" || return 1
+      groups=2
+    fi
+  else
+    if [[ "$left" == *.* ]]; then
+      tail=${left##*:}
+      left=${left%:*}
+      valid_ipv4 "$tail" || return 1
+      groups=2
+    fi
+  fi
+
+  local part seg
+  local -a segs=()
+  for part in "$left" "$right"; do
+    [[ -n "$part" ]] || continue
+    IFS=':' read -r -a segs <<<"$part"
+    for seg in "${segs[@]}"; do
+      [[ "$seg" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+      (( groups += 1 ))
+    done
+  done
+
+  if (( has_double )); then
+    (( groups < 8 ))
+  else
+    (( groups == 8 ))
+  fi
+}
+
+is_ip_address() {
+  valid_ipv4 "${1:-}" || valid_ipv6 "${1:-}"
+}
+
+valid_address() {
+  local addr=${1:-}
+  [[ -n "$addr" ]] || return 1
+  if [[ "$addr" =~ ^[0-9.]+$ ]]; then
+    valid_ipv4 "$addr"
+    return
+  fi
+  is_ip_address "$addr" || valid_domain "$addr"
+}
+
+detect_public_ip() {
+  local family=$1 ip url validate
+  local -a urls=()
+  case "$family" in
+    4) validate=valid_ipv4; urls=(https://api.ipify.org https://ipv4.icanhazip.com https://ifconfig.me/ip) ;;
+    6) validate=valid_ipv6; urls=(https://api6.ipify.org https://ipv6.icanhazip.com https://ifconfig.me/ip) ;;
+    *) return 1 ;;
+  esac
+  for url in "${urls[@]}"; do
+    ip=$(curl "-$family" --connect-timeout 2 --max-time 3 -fsSL "$url" 2>/dev/null) || continue
+    ip=${ip#"${ip%%[![:space:]]*}"}
+    ip=${ip%"${ip##*[![:space:]]}"}
+    if "$validate" "$ip"; then
       printf '%s\n' "$ip"
       return 0
     fi
   done
+  return 1
+}
+
+probe_public_addresses() {
+  local family address
+  PUBLIC_IPV4="" PUBLIC_IPV6=""
+  while read -r family address; do
+    case "$family" in
+      4) PUBLIC_IPV4=$address ;;
+      6) PUBLIC_IPV6=$address ;;
+    esac
+  done < <(
+    printf '4 %s\n' "$(detect_public_ip 4 || true)" &
+    printf '6 %s\n' "$(detect_public_ip 6 || true)" &
+    wait
+  )
 }
 
 detect_reality_sni() {
@@ -1176,11 +1285,31 @@ EOF
 
 prompt_address() {
   local default_addr=${1:-} addr
-  [[ -n "$default_addr" ]] || default_addr=$(detect_public_ipv4 || true)
   while true; do
     addr=$(ui_input "节点连接地址 (IP 或域名)：" "$default_addr") || return 1
-    [[ -n "$addr" ]] && { printf '%s\n' "$addr"; return 0; }
-    ui_warn "地址不能为空"
+    if [[ -z "$addr" ]]; then
+      ui_warn "地址不能为空"
+      continue
+    fi
+    if valid_address "$addr"; then
+      printf '%s\n' "$addr"
+      return 0
+    fi
+    ui_warn "连接地址格式无效（请输入合法 IPv4、IPv6 或域名，勿包含端口）：${addr}"
+    default_addr=$addr
+  done
+}
+
+prompt_optional_address() {
+  local prompt=$1 default_addr=${2:-} placeholder=${3:-可选} addr
+  while true; do
+    addr=$(ui_input "$prompt" "$default_addr" "$placeholder") || return 1
+    if [[ -z "$addr" ]] || valid_address "$addr"; then
+      printf '%s\n' "$addr"
+      return 0
+    fi
+    ui_warn "地址格式无效（请输入合法 IPv4、IPv6 或域名，勿包含端口）：${addr}"
+    default_addr=$addr
   done
 }
 
@@ -1327,8 +1456,8 @@ manage_edit_node() {
       xhttp-h3)
         items=(
           "监听端口 (UDP)   : ${port}"
-          "TLS 域名         : ${sni}"
           "连接地址         : ${address}"
+          "TLS 域名         : ${sni}"
           "XHTTP 路径       : ${path}"
           "WARP 出站        : ${warp_label}"
           "重置凭据 (UUID)"
@@ -1406,8 +1535,7 @@ manage_edit_node() {
         ;;
 
       "连接地址"*)
-        new_val=$(ui_input "节点连接地址 (IP 或域名)：" "$address") || continue
-        [[ -n "$new_val" ]] || { ui_error "地址不能为空"; ui_pause; continue; }
+        new_val=$(prompt_address "$address") || continue
         draft_json=$(jq -c --arg a "$new_val" '.address = $a' <<<"$draft_json")
         if [[ "$core" == "sing-box" && "$tls_mode" == "acme" ]] && has_valid_acme; then
           local root_d
@@ -1419,7 +1547,7 @@ manage_edit_node() {
         ;;
 
       "优选域名/IP"*)
-        new_val=$(ui_input "优选域名/IP（留空还原默认域名）：" "$preferred" "可选") || continue
+        new_val=$(prompt_optional_address "优选域名/IP（留空还原默认域名）：" "$preferred" "可选") || continue
         draft_json=$(jq -c --arg pref "$new_val" '
           .preferred_address = $pref
           | .address = (if $pref != "" then $pref else .sni end)
@@ -1430,11 +1558,8 @@ manage_edit_node() {
         new_val=$(ui_input "新域名：" "$sni") || continue
         valid_domain "$new_val" || { ui_error "域名格式无效：$new_val"; ui_pause; continue; }
         draft_json=$(jq -c --arg s "$new_val" '
-          . as $old
-          | .sni = $s
+          .sni = $s
           | if (.type == "ws" or .type == "tunnel-named") and (.preferred_address // "") == "" then
-              .address = $s
-            elif .type == "xhttp-h3" and $old.address == $old.sni then
               .address = $s
             else . end
         ' <<<"$draft_json")
@@ -1702,7 +1827,7 @@ deploy_nodes_interactive() {
     warp="true"
   fi
 
-  local public_ip="" reality_sni="" need_xray=0 need_sb=0
+  local public_ip=$PUBLIC_IPV4 reality_sni="" need_xray=0 need_sb=0
   local quick_port="" named_token="" named_sni="" named_port=""
   local -a tips=()
 
@@ -1722,10 +1847,9 @@ deploy_nodes_interactive() {
 
   for t in "${selected_types[@]}"; do
     case "$t" in
-      tcp|xhttp|tuic|anytls|hysteria2)
+      tcp|xhttp|xhttp-h3|tuic|anytls|hysteria2)
         if [[ -z "$public_ip" ]]; then
-          public_ip=$(detect_public_ipv4 || true)
-          [[ -n "$public_ip" ]] || { public_ip=$(prompt_address) || return 0; }
+          public_ip=$(prompt_address "$PUBLIC_IPV6") || return 0
         fi
         ;;
     esac
@@ -1762,11 +1886,15 @@ deploy_nodes_interactive() {
 
       xhttp-h3)
         port=$(random_port "$draft_nodes")
+        address=$public_ip
         sni="h3.$(acme_domain)"
-        address=$sni
         path="/$(random_hex 6)"
         uuid=$("$XRAY_BIN" uuid)
-        tips+=("XHTTP-H3：请将 ${sni} 解析到 ${public_ip:-服务器 IP}（Cloudflare 关闭小黄云），并放行 UDP 端口 ${port}。")
+        if is_ip_address "$address"; then
+          tips+=("XHTTP-H3：已默认直连 IP（${address}），无需配置 DNS 解析，请确保放行 UDP 端口 ${port}。")
+        else
+          tips+=("XHTTP-H3：请确认 ${address} 已解析到服务器 IP（Cloudflare 关闭小黄云），并放行 UDP 端口 ${port}。")
+        fi
         ;;
 
       ws)
@@ -1775,7 +1903,7 @@ deploy_nodes_interactive() {
         sub=$(ui_input "子域名前缀（根域名 $(acme_domain)）：" "cdn") || return 0
         sni="${sub}.$(acme_domain)"
         valid_domain "$sni" || { ui_error "域名格式无效：$sni"; return 1; }
-        preferred=$(ui_input "优选域名/IP（留空直接用 ${sni}）：" "" "可选") || return 0
+        preferred=$(prompt_optional_address "优选域名/IP（留空直接用 ${sni}）：" "" "可选") || return 0
         address=${preferred:-$sni}
         port=$(random_port "$draft_nodes")
         client_port=443
@@ -1788,7 +1916,7 @@ deploy_nodes_interactive() {
         ui_info "配置 Cloudflare 临时隧道："
         port=$(random_port "$draft_nodes")
         quick_port=$port
-        preferred=$(ui_input "优选域名/IP（留空使用临时域名）：" "" "可选") || return 0
+        preferred=$(prompt_optional_address "优选域名/IP（留空使用临时域名）：" "" "可选") || return 0
         address=${preferred:-pending.trycloudflare.com}
         sni="pending.trycloudflare.com"
         path="/$(random_hex 6)"
@@ -1803,7 +1931,7 @@ deploy_nodes_interactive() {
         valid_domain "$sni" || { ui_error "域名格式无效：$sni"; return 1; }
         named_token=$(gum input --password --prompt "Cloudflare Tunnel Token： " --prompt.foreground 212) || return 0
         [[ -n "$named_token" ]] || { ui_error "Token 不能为空"; return 1; }
-        preferred=$(ui_input "优选域名/IP（留空直接用 ${sni}）：" "" "可选") || return 0
+        preferred=$(prompt_optional_address "优选域名/IP（留空直接用 ${sni}）：" "" "可选") || return 0
         address=${preferred:-$sni}
         port=$(random_port "$draft_nodes")
         named_sni=$sni
@@ -1989,7 +2117,9 @@ show_status_bar() {
   count=$(nodes_read | jq 'length')
 
   gum style --border rounded --border-foreground 240 --padding "0 1" --margin "0 0 1 0" \
-    "Xray: ${xray_st}  |  sing-box: ${sb_st}  |  节点数: ${count}  |  ACME: ${acme_st}"
+    "Xray: ${xray_st}  |  sing-box: ${sb_st}  |  节点数: ${count}  |  ACME: ${acme_st}
+公网 IPv4: ${PUBLIC_IPV4:-未探测到}
+公网 IPv6: ${PUBLIC_IPV6:-未探测到}"
 }
 
 main_menu() {
@@ -1998,8 +2128,12 @@ main_menu() {
   ensure_gum
   install_rb_command
 
+  ui_info "正在查询公网 IPv4 / IPv6…"
+  probe_public_addresses
+
   if [[ $(nodes_read | jq 'length') -eq 0 ]]; then
     ui_title "欢迎使用 Rainbow"
+    show_status_bar
     gum style --faint "当前尚未搭建任何节点，可通过快速引导按步骤完成证书与节点部署。"
     printf '\n'
     if ui_confirm "是否启动快速部署引导？（选否直接进入主菜单）" true; then
