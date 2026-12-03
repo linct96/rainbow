@@ -924,8 +924,7 @@ node_short_tag() {
     xhttp-h2)     printf 'H2' ;;
     xhttp-h3)     printf 'H3' ;;
     ws)           printf 'WS' ;;
-    tunnel-quick) printf 'TUNNEL' ;;
-    tunnel-named) printf 'TUNNEL-NAMED' ;;
+    tunnel-quick|tunnel-named) printf 'TUNNEL' ;;
     tuic)         printf 'TUIC' ;;
     anytls)       printf 'ANYTLS' ;;
     hysteria2)    printf 'HY2' ;;

@@ -153,7 +153,8 @@ expect_link "$tmp/deployed" '隧道路由：Cloudflare Zero Trust Published Appl
 show_all_nodes > "$tmp/links"
 assert_eq 10 "$(grep -Ec '^(vless|tuic|anytls|hysteria2)://' "$tmp/links")" "列出所有分享链接"
 expect_link "$tmp/links" '^vless://[^@]+@jp-ws\.example\.com:443\?.*#jp-WS$'
-expect_link "$tmp/links" '^vless://[^@]+@jp-tunnel\.example\.com:443\?.*#jp-TUNNEL-NAMED$'
+expect_link "$tmp/links" '^vless://[^@]+@jp-tunnel\.example\.com:443\?.*#jp-TUNNEL$'
+expect_link "$tmp/links" '^vless://[^@]+@fresh\.trycloudflare\.com:443\?.*#jp-TUNNEL$'
 
 printf '==> 编辑 WS 并保存（验证回源与优选提示）\n'
 printf '%s\n' 'ws' '客户端 CF 端口' '2053' '监听端口' '优选域名/IP' '保存并应用' > "$tmp/choose"
@@ -241,7 +242,7 @@ assert_eq '[true,true,true,true,false]' \
   "$(nodes_read | jq -c '[.ws.warp, .["tunnel-quick"].warp, .["tunnel-named"].warp, .tuic.warp, .raw.warp]')" \
   "WARP 只应用到本次所选节点"
 expect_link "$tmp/deployed_warnings" '1-65535'
-for pair in 'ws:WS' 'tunnel-named:TUNNEL-NAMED'; do
+for pair in 'ws:WS' 'tunnel-named:TUNNEL'; do
   assert_eq 'test-dec' "$(jq -r --arg tag "rainbow-${pair%:*}" '.inbounds[] | select(.tag == $tag) | .settings.decryption' "$XRAY_CONFIG")" \
     "${pair%:*} 启用服务端解密"
   expect_link "$tmp/deployed_enc" "^vless://[^?]+\\?encryption=test%2[Ff]enc&.*#jp-${pair#*:}-WARP$"
