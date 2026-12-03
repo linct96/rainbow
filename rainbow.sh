@@ -853,7 +853,7 @@ render_node_uri() {
     elif .type == "xhttp-h3" then
       "vless://\(.uuid)@\($host):\(.port)?encryption=none&security=tls&sni=\(.sni)&alpn=h3&type=xhttp&path=\(.path | @uri)&mode=auto#\($tag)"
     elif .type == "ws" then
-      "vless://\(.uuid)@\($host):\(.port)?encryption=\((.encryption // "none") | @uri)&security=tls&sni=\(.sni)&fp=chrome&type=ws&host=\(.sni)&path=\(.path | @uri)#\($tag)"
+      "vless://\(.uuid)@\($host):\(.client_port // .port)?encryption=\((.encryption // "none") | @uri)&security=tls&sni=\(.sni)&fp=chrome&type=ws&host=\(.sni)&path=\(.path | @uri)#\($tag)"
     elif (.type == "tunnel-quick" or .type == "tunnel-named") then
       "vless://\(.uuid)@\($host):443?encryption=\((.encryption // "none") | @uri)&security=tls&sni=\(.sni)&fp=chrome&type=ws&host=\(.sni)&path=\(.path | @uri)#\($tag)"
     elif .type == "tuic" then
@@ -1054,28 +1054,6 @@ port_occupied() {
   ss "$ss_flag" 2>/dev/null | awk 'NR>1 {print $4}' | grep -qE ":${port}$"
 }
 
-choose_cf_https_port() {
-  local key=$1 p picked port
-  while true; do
-    local -a opts=()
-    for p in 443 2053 2083 2087 2096 8443; do
-      if port_occupied "$key" "$p" tcp; then
-        opts+=("${p}  (已被占用)")
-      else
-        opts+=("$p")
-      fi
-    done
-    picked=$(ui_choose "选择 Cloudflare HTTPS 代理端口：" "${opts[@]}") || return 1
-    port=$(awk '{print $1}' <<<"$picked")
-    if port_occupied "$key" "$port" tcp; then
-      ui_warn "端口 ${port} 已被占用，请更换其他端口"
-      continue
-    fi
-    printf '%s\n' "$port"
-    return 0
-  done
-}
-
 manage_edit_node() {
   ui_title "编辑节点"
   local nodes_json keys key
@@ -1114,8 +1092,9 @@ manage_edit_node() {
       printf '\n'
     fi
 
-    local address sni path warp preferred tls_mode enc warp_label enc_label pref_label
+    local address sni path warp preferred tls_mode enc client_port warp_label enc_label pref_label
     port=$(jq -r '.port' <<<"$draft_json")
+    client_port=$(jq -r '.client_port // .port' <<<"$draft_json")
     address=$(jq -r '.address // ""' <<<"$draft_json")
     sni=$(jq -r '.sni // ""' <<<"$draft_json")
     path=$(jq -r '.path // ""' <<<"$draft_json")
@@ -1161,7 +1140,8 @@ manage_edit_node() {
         ;;
       ws)
         items=(
-          "CF HTTPS 端口    : ${port}"
+          "监听端口 (源站)  : ${port}"
+          "客户端 CF 端口   : ${client_port}"
           "服务域名         : ${sni}"
           "优选域名/IP      : ${pref_label}"
           "WebSocket 路径   : ${path}"
@@ -1224,9 +1204,9 @@ manage_edit_node() {
         draft_json=$(jq -c --argjson p "$new_val" '.port = $p' <<<"$draft_json")
         ;;
 
-      "CF HTTPS 端口"*)
-        new_val=$(choose_cf_https_port "$key") || continue
-        draft_json=$(jq -c --argjson p "$new_val" '.port = $p' <<<"$draft_json")
+      "客户端 CF 端口"*)
+        new_val=$(ui_choose "选择客户端 Cloudflare HTTPS 端口：" 443 2053 2083 2087 2096 8443) || continue
+        draft_json=$(jq -c --argjson cp "$new_val" '.client_port = $cp' <<<"$draft_json")
         ;;
 
       "连接地址"*)
@@ -1339,6 +1319,8 @@ manage_edit_node() {
           draft_json=$(nodes_read | jq -c '.["tunnel-quick"]')
         elif [[ "$type" == "tunnel-named" && "$new_port" != "$old_port" ]]; then
           ui_warn "本地回源端口已变更，请同步更新 Cloudflare Published Application 为：http://127.0.0.1:${new_port}"
+        elif [[ "$type" == "ws" && "$new_port" != "$old_port" && "$new_port" != "$client_port" ]]; then
+          ui_warn "源站监听端口已变更为 ${new_port}，请同步更新 Cloudflare Origin Rule 回源端口。"
         fi
 
         ui_info "$(node_type_title "$key") 节点已更新并生效！"
@@ -1542,7 +1524,7 @@ deploy_nodes_interactive() {
   done
 
   for t in "${selected_types[@]}"; do
-    local port address sni="" path="" uuid="" password="" priv="" pub="" sid=""
+    local port client_port=0 address sni="" path="" uuid="" password="" priv="" pub="" sid=""
     local preferred="" tls_mode="" cert_sha256="" node_json
 
     case "$t" in
@@ -1576,10 +1558,11 @@ deploy_nodes_interactive() {
         valid_domain "$sni" || { ui_error "域名格式无效：$sni"; return 1; }
         preferred=$(ui_input "优选域名/IP（留空直接用 ${sni}）：" "" "可选") || return 0
         address=${preferred:-$sni}
-        port=$(choose_cf_https_port ws) || return 0
+        port=$(random_port)
+        client_port=443
         path="/$(random_hex 6)"
         uuid=$("$XRAY_BIN" uuid)
-        tips+=("WS CF-CDN：请在 Cloudflare 将 ${sni} 指向服务器 IP，开启小黄云，SSL/TLS 设为 Full (strict)。")
+        tips+=("WS CF-CDN：请在 Cloudflare 将 ${sni} 指向服务器 IP（开启小黄云、SSL/TLS 设为 Full (strict)），并配置 Origin Rule 将回源端口改写为 ${port}。")
         ;;
 
       tunnel-quick)
@@ -1640,7 +1623,8 @@ deploy_nodes_interactive() {
         }')
     else
       node_json=$(jq -n \
-        --arg type "$t" --argjson port "$port" --arg address "$address" --argjson warp "$warp" \
+        --arg type "$t" --argjson port "$port" --argjson client_port "$client_port" \
+        --arg address "$address" --argjson warp "$warp" \
         --arg uuid "$uuid" --arg sni "$sni" --arg path "$path" \
         --arg private_key "$priv" --arg public_key "$pub" --arg short_id "$sid" \
         --arg preferred_address "$preferred" '
@@ -1649,7 +1633,7 @@ deploy_nodes_interactive() {
           uuid: $uuid, sni: $sni, path: $path,
           private_key: $private_key, public_key: $public_key, short_id: $short_id,
           decryption: "none", encryption: "none", preferred_address: $preferred_address
-        }')
+        } + if $client_port > 0 then {client_port: $client_port} else {} end')
     fi
     nodes_set "$t" "$node_json"
   done

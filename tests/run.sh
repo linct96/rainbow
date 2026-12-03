@@ -65,7 +65,7 @@ nodes_write "$(jq -n --arg pin "$hy2_pin" '{
     uuid: "33333333-3333-3333-3333-333333333333", sni: "h3.example.com", path: "/h3path"
   },
   "ws": {
-    core: "xray", type: "ws", port: 443, address: "cdn.cf.example", warp: false,
+    core: "xray", type: "ws", port: 20004, client_port: 2053, address: "cdn.cf.example", warp: false,
     uuid: "44444444-4444-4444-4444-444444444444", sni: "cdn.example.com", path: "/wspath",
     decryption: "mlkem768x25519plus.native.dec", encryption: "mlkem768x25519plus.native.enc"
   },
@@ -124,6 +124,12 @@ assert_eq "$SELF_CERT" \
 uri_xhttp=$(render_node_uri xhttp "$(nodes_read | jq -c '.xhttp')")
 [[ "$uri_xhttp" == vless://22222222-2222-2222-2222-222222222222@\[2001:db8::1\]:20002*security=reality*WARP ]] \
   || { echo "XHTTP IPv6+WARP 链接格式异常: $uri_xhttp" >&2; exit 1; }
+
+uri_ws=$(render_node_uri ws "$(nodes_read | jq -c '.ws')")
+[[ "$uri_ws" == vless://44444444-4444-4444-4444-444444444444@cdn.cf.example:2053*sni=cdn.example.com* ]] \
+  || { echo "WS CDN 应使用 client_port 渲染分享链接: $uri_ws" >&2; exit 1; }
+assert_eq "20004" \
+  "$(jq -r '.inbounds[] | select(.tag=="rainbow-ws") | .port' <<<"$xray_cfg")" "WS 源站监听使用高位 port"
 
 uri_tunnel=$(render_node_uri tunnel-named "$(nodes_read | jq -c '.["tunnel-named"]')")
 [[ "$uri_tunnel" == vless://66666666-6666-6666-6666-666666666666@cf.best.ip:443*sni=tun.example.com*host=tun.example.com* ]] \
