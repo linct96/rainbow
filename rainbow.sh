@@ -1238,7 +1238,7 @@ menu_sing_box() {
 }
 
 # ==============================================================================
-# 查看节点、切换 WARP、卸载节点与一键卸载
+# 查看节点、编辑节点、卸载节点与一键卸载
 # ==============================================================================
 
 show_all_nodes() {
@@ -1548,56 +1548,6 @@ manage_edit_node() {
         ;;
     esac
   done
-}
-
-manage_warp_switch() {
-  ui_title "切换节点 WARP 出口"
-  local nodes_json keys key
-  nodes_json=$(nodes_read)
-  keys=$(jq -r 'keys[]' <<<"$nodes_json")
-  if [[ -z "$keys" ]]; then
-    gum style --faint "当前没有可切换的节点。"
-    return 0
-  fi
-
-  local -a options=() selected_items=() selected_args=()
-  local title port is_warp label
-  while IFS= read -r key; do
-    [[ -n "$key" ]] || continue
-    title=$(node_type_title "$key")
-    port=$(jq -r --arg k "$key" '.[$k].port' <<<"$nodes_json")
-    is_warp=$(jq -r --arg k "$key" '.[$k].warp' <<<"$nodes_json")
-    label="${key}  |  ${title} (端口 ${port})"
-    options+=("$label")
-    [[ "$is_warp" == "true" ]] && selected_items+=("$label")
-  done <<<"$keys"
-
-  if [[ ${#selected_items[@]} -gt 0 ]]; then
-    local selected_csv
-    selected_csv=$(IFS=,; printf '%s' "${selected_items[*]}")
-    selected_args=(--selected "$selected_csv")
-  fi
-
-  local chosen
-  chosen=$(gum choose --no-limit --cursor.foreground 212 --selected.foreground 212 \
-    --header "空格勾选走 WARP 的节点，回车保存（Esc 取消）：" \
-    ${selected_args[@]+"${selected_args[@]}"} "${options[@]}") || return 0
-
-  local warp_keys_json='[]'
-  if [[ -n "$chosen" ]]; then
-    ensure_warp || return 1
-    warp_keys_json=$(printf '%s\n' "$chosen" | awk '{print $1}' | jq -R . | jq -s .)
-  fi
-
-  local next
-  next=$(jq --argjson w "$warp_keys_json" '
-    with_entries(.value.warp = (.key as $k | ($w | index($k) != null)))
-  ' <<<"$nodes_json")
-  nodes_write "$next"
-
-  apply_core_if_installed xray || true
-  apply_core_if_installed sing-box || true
-  ui_info "节点 WARP 出口已更新"
 }
 
 manage_remove_nodes() {
@@ -2025,7 +1975,6 @@ main_menu() {
       "搭建 Xray 节点" \
       "搭建 sing-box 节点" \
       "编辑节点" \
-      "切换节点 WARP 出口" \
       "卸载节点" \
       "证书管理" \
       "更新脚本" \
@@ -2037,7 +1986,6 @@ main_menu() {
       "搭建 Xray 节点")     menu_xray ;;
       "搭建 sing-box 节点") menu_sing_box ;;
       "编辑节点")           manage_edit_node || true; ui_pause ;;
-      "切换节点 WARP 出口") manage_warp_switch || true; ui_pause ;;
       "卸载节点")           manage_remove_nodes || true; ui_pause ;;
       "证书管理")           manage_tls ;;
       "更新脚本")           update_rainbow || true; ui_pause ;;

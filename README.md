@@ -40,7 +40,6 @@ rb
 - **按需安装**：仅在搭建对应协议或开启 WARP / ACME / Tunnel 时才下载安装 `xray`、`sing-box`、`wgcf`、`lego`、`cloudflared`。
 - **单数据源驱动**：所有节点状态保存在 `/root/rainbow/nodes.json`，增删节点或切换 WARP 时自动重新渲染配置、校验并重启服务。
 - **属性面板微调节点**：支持按字段查看并微调已有节点的端口、连接地址、伪装/服务域名、优选域名、路径、VLESS ENC、WARP 出站与重置凭据，点击「保存并应用」一次性生效。
-- **一键切换 WARP**：通过多选菜单直接勾选/取消各节点的 WARP 出站，无需重建节点。
 - **ACME 自动续期**：通过 `lego` + Cloudflare DNS-01 申请根域名与泛域名证书（`example.com` + `*.example.com`），并注册 `rainbow-acme.timer` 每日检查续期。
 - **独立目录与服务**：全部文件位于 `/root/rainbow/`，systemd 服务名为 `rainbow-xray`、`rainbow-sing-box`、`rainbow-cloudflared-quick`、`rainbow-cloudflared-named`、`rainbow-acme.timer`，支持主菜单一键彻底卸载。
 
