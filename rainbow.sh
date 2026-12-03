@@ -514,6 +514,36 @@ acme_renew() {
   ui_info "ACME 证书已续期并重载服务"
 }
 
+configure_acme_interactive() {
+  local domain token src_cert src_key
+  domain=$(ui_input "根域名：" "$(acme_domain || true)" "example.com") || return 1
+  domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]' | sed 's/\.$//')
+  valid_domain "$domain" || { ui_error "域名格式无效：$domain"; return 1; }
+  token=$(gum input --password --prompt "Cloudflare API Token： " --prompt.foreground 212 \
+    --placeholder "需 Zone:Read 与 DNS:Edit 权限") || return 1
+  [[ -n "$token" ]] || { ui_error "Token 不能为空"; return 1; }
+
+  ensure_lego || return 1
+  install -d -m 0700 "$ACME_HOME" "$ACME_DATA" "$(dirname "$ACME_CERT")"
+  printf '%s\n' "$token" > "$ACME_TOKEN_FILE"
+  chmod 0600 "$ACME_TOKEN_FILE"
+
+  run_spin "正在向 Let's Encrypt 申请 ${domain} 与 *.${domain} 证书..." \
+    env CF_DNS_API_TOKEN_FILE="$ACME_TOKEN_FILE" "$LEGO_BIN" run \
+      --accept-tos --server letsencrypt --dns cloudflare \
+      --domains "$domain" --domains "*.$domain" --path "$ACME_DATA" || return 1
+
+  src_cert="$ACME_DATA/certificates/${domain}.crt"
+  src_key="$ACME_DATA/certificates/${domain}.key"
+  install -m 0644 "$src_cert" "$ACME_CERT"
+  install -m 0600 "$src_key" "$ACME_KEY"
+  printf '%s\n' "$domain" > "$TLS_DOMAIN_FILE"
+  install_acme_timer
+  systemctl is-active --quiet "$XRAY_SERVICE" && systemctl restart "$XRAY_SERVICE" || true
+  systemctl is-active --quiet "$SING_BOX_SERVICE" && systemctl restart "$SING_BOX_SERVICE" || true
+  ui_info "ACME 证书配置成功，已开启每日自动续期"
+}
+
 manage_tls() {
   while true; do
     ui_title "证书管理"
@@ -534,33 +564,7 @@ manage_tls() {
 
     case "$action" in
       "申请 / 更新 ACME 证书")
-        local domain token src_cert src_key
-        domain=$(ui_input "根域名：" "$(acme_domain || true)" "example.com") || continue
-        domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]' | sed 's/\.$//')
-        valid_domain "$domain" || { ui_error "域名格式无效：$domain"; ui_pause; continue; }
-        token=$(gum input --password --prompt "Cloudflare API Token： " --prompt.foreground 212 \
-          --placeholder "需 Zone:Read 与 DNS:Edit 权限") || continue
-        [[ -n "$token" ]] || { ui_error "Token 不能为空"; ui_pause; continue; }
-
-        ensure_lego || { ui_pause; continue; }
-        install -d -m 0700 "$ACME_HOME" "$ACME_DATA" "$(dirname "$ACME_CERT")"
-        printf '%s\n' "$token" > "$ACME_TOKEN_FILE"
-        chmod 0600 "$ACME_TOKEN_FILE"
-
-        if run_spin "正在向 Let's Encrypt 申请 ${domain} 与 *.${domain} 证书..." \
-            env CF_DNS_API_TOKEN_FILE="$ACME_TOKEN_FILE" "$LEGO_BIN" run \
-              --accept-tos --server letsencrypt --dns cloudflare \
-              --domains "$domain" --domains "*.$domain" --path "$ACME_DATA"; then
-          src_cert="$ACME_DATA/certificates/${domain}.crt"
-          src_key="$ACME_DATA/certificates/${domain}.key"
-          install -m 0644 "$src_cert" "$ACME_CERT"
-          install -m 0600 "$src_key" "$ACME_KEY"
-          printf '%s\n' "$domain" > "$TLS_DOMAIN_FILE"
-          install_acme_timer
-          systemctl is-active --quiet "$XRAY_SERVICE" && systemctl restart "$XRAY_SERVICE" || true
-          systemctl is-active --quiet "$SING_BOX_SERVICE" && systemctl restart "$SING_BOX_SERVICE" || true
-          ui_info "ACME 证书配置成功，已开启每日自动续期"
-        fi
+        configure_acme_interactive || true
         ui_pause
         ;;
       "移除 ACME 证书")
@@ -824,10 +828,10 @@ render_node_uri() {
   label="${prefix}-$(node_short_tag "$key")"
   [[ $(jq -r '.warp // false' <<<"$node_json") == "true" ]] && label+="-WARP"
 
-  jq -r --arg label "$label" '
+  jq -r --arg share_label "$label" '
     def fmt_host: if (contains(":") and (startswith("[") | not)) then "[" + . + "]" else . end;
     (.address | fmt_host) as $host |
-    ($label | @uri) as $tag |
+    ($share_label | @uri) as $tag |
     if .type == "tcp" then
       "vless://\(.uuid)@\($host):\(.port)?encryption=none&flow=xtls-rprx-vision&security=reality&sni=\(.sni)&fp=chrome&pbk=\(.public_key)&sid=\(.short_id)&type=tcp&headerType=none#\($tag)"
     elif .type == "xhttp" then
@@ -1359,12 +1363,288 @@ uninstall_rainbow() {
   systemctl daemon-reload || true
   rm -rf -- "$RAINBOW_HOME" "$RAINBOW_BIN"
   ui_info "Rainbow 已彻底卸载。"
+  printf '\n如需再次安装，请运行：\n  bash <(curl -Ls %s)\n' "$RAINBOW_URL"
   exit 0
+}
+
+# ==============================================================================
+# 首次运行线性引导
+# ==============================================================================
+
+wizard_protocol_options() {
+  printf '%s\n' \
+    "tcp           |  VLESS REALITY TCP（推荐直连，免域名）" \
+    "xhttp         |  VLESS REALITY XHTTP（推荐直连，免域名）" \
+    "hysteria2     |  Hysteria2（高速 UDP，抗弱网）" \
+    "tuic          |  TUIC（QUIC 高速直连）" \
+    "anytls        |  AnyTLS（轻量化直连）"
+  if has_valid_acme; then
+    printf '%s\n' \
+      "xhttp-h3      |  VLESS XHTTP H3（直连 QUIC，需 UDP 放行）" \
+      "ws            |  VLESS WS + Cloudflare CDN（套盾防封）"
+  fi
+  printf '%s\n' \
+    "tunnel-quick  |  Cloudflare 临时隧道（免域名穿透，测试用）" \
+    "tunnel-named  |  Cloudflare 固定隧道（自有域名穿透）"
+}
+
+onboarding_wizard() {
+  # ---- 步骤 1/3：域名与证书 ----
+  ui_title "快速引导 (1/3) · 域名与证书"
+  if has_valid_acme; then
+    gum style --foreground 42 "已检测到有效 ACME 证书 ($(acme_domain))，将自动复用。"
+    printf '\n'
+  else
+    gum style --faint "配置 Cloudflare ACME 泛域名证书后，可启用 H3 / WS CDN 节点，sing-box 也将使用正式证书。"
+    gum style --faint "如果没有域名，可直接跳过，使用 REALITY / 自签 sing-box / 临时隧道。"
+    printf '\n'
+    if ui_confirm "是否现在申请 Cloudflare ACME 证书？" false; then
+      configure_acme_interactive || {
+        ui_warn "证书申请未完成，将继续以无 ACME 证书模式部署。"
+      }
+      printf '\n'
+    fi
+  fi
+
+  # ---- 步骤 2/3：选择要搭建的节点 ----
+  ui_title "快速引导 (2/3) · 选择节点"
+  local -a proto_options=()
+  local line chosen
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && proto_options+=("$line")
+  done < <(wizard_protocol_options)
+
+  chosen=$(gum choose --no-limit --cursor.foreground 212 --selected.foreground 212 \
+    --header "空格勾选要安装的协议（可多选），回车继续（Esc 返回主菜单）：" \
+    "${proto_options[@]}") || return 0
+  if [[ -z "$chosen" ]]; then
+    ui_warn "未选择任何节点，进入主菜单。"
+    return 0
+  fi
+
+  local -a selected_types=()
+  local t
+  while IFS= read -r t; do
+    [[ -n "$t" ]] && selected_types+=("$t")
+  done < <(printf '%s\n' "$chosen" | awk '{print $1}')
+
+  # ---- 步骤 3/3：统一选项与极简部署 ----
+  ui_title "快速引导 (3/3) · 参数确认与部署"
+  local warp="false"
+  if ui_confirm "是否让所选节点默认走 WARP 出站？" false; then
+    ensure_warp || return 1
+    warp="true"
+  fi
+
+  local public_ip="" reality_sni="" need_xray=0 need_sb=0
+  local quick_port="" named_token="" named_sni="" named_port=""
+  local -a tips=()
+
+  for t in "${selected_types[@]}"; do
+    case "$t" in
+      tcp|xhttp|xhttp-h3|ws|tunnel-quick|tunnel-named) need_xray=1 ;;
+      tuic|anytls|hysteria2) need_sb=1 ;;
+    esac
+  done
+
+  if (( need_xray )); then
+    ensure_xray || return 1
+  fi
+  if (( need_sb )); then
+    ensure_sing_box || return 1
+  fi
+
+  # 直连节点统一探测一次公网 IPv4
+  for t in "${selected_types[@]}"; do
+    case "$t" in
+      tcp|xhttp|tuic|anytls|hysteria2)
+        if [[ -z "$public_ip" ]]; then
+          public_ip=$(detect_public_ipv4 || true)
+          [[ -n "$public_ip" ]] || { public_ip=$(prompt_address) || return 0; }
+        fi
+        ;;
+    esac
+  done
+
+  # REALITY 节点统一探测一次地区推荐伪装域名
+  for t in "${selected_types[@]}"; do
+    if [[ "$t" == "tcp" || "$t" == "xhttp" ]]; then
+      reality_sni=$(detect_reality_sni)
+      break
+    fi
+  done
+
+  # 逐个生成并写入 nodes.json（仅对专属必填项交互）
+  for t in "${selected_types[@]}"; do
+    local port address sni="" path="" uuid="" password="" priv="" pub="" sid=""
+    local preferred="" tls_mode="" cert_sha256="" node_json
+
+    case "$t" in
+      tcp|xhttp)
+        port=$(random_port)
+        address=$public_ip
+        sni=$reality_sni
+        [[ "$t" == "xhttp" ]] && path="/$(random_hex 6)"
+        local keys
+        keys=$("$XRAY_BIN" x25519)
+        priv=$(awk -F ': *' 'tolower($1) ~ /^private/ {print $2; exit}' <<<"$keys")
+        pub=$(awk -F ': *' 'tolower($1) ~ /^(password|public)/ {print $2; exit}' <<<"$keys")
+        sid=$(random_hex 8)
+        uuid=$("$XRAY_BIN" uuid)
+        ;;
+
+      xhttp-h3)
+        port=$(random_port)
+        sni="h3.$(acme_domain)"
+        address=$sni
+        path="/$(random_hex 6)"
+        uuid=$("$XRAY_BIN" uuid)
+        tips+=("XHTTP-H3：请将 ${sni} 解析到 ${public_ip:-服务器 IP}（Cloudflare 关闭小黄云），并放行 UDP 端口 ${port}。")
+        ;;
+
+      ws)
+        ui_info "配置 VLESS WS + Cloudflare CDN："
+        local sub
+        sub=$(ui_input "子域名前缀（根域名 $(acme_domain)）：" "cdn") || return 0
+        sni="${sub}.$(acme_domain)"
+        valid_domain "$sni" || { ui_error "域名格式无效：$sni"; return 1; }
+        preferred=$(ui_input "优选域名/IP（留空直接用 ${sni}）：" "" "可选") || return 0
+        address=${preferred:-$sni}
+        port=$(ui_choose "选择 Cloudflare HTTPS 代理端口：" 443 2053 2083 2087 2096 8443) || return 0
+        path="/$(random_hex 6)"
+        uuid=$("$XRAY_BIN" uuid)
+        tips+=("WS CF-CDN：请在 Cloudflare 将 ${sni} 指向服务器 IP，开启小黄云，SSL/TLS 设为 Full (strict)。")
+        ;;
+
+      tunnel-quick)
+        ui_info "配置 Cloudflare 临时隧道："
+        port=$(random_port)
+        quick_port=$port
+        preferred=$(ui_input "优选域名/IP（留空使用临时域名）：" "" "可选") || return 0
+        address=${preferred:-pending.trycloudflare.com}
+        sni="pending.trycloudflare.com"
+        path="/$(random_hex 6)"
+        uuid=$("$XRAY_BIN" uuid)
+        ;;
+
+      tunnel-named)
+        ui_info "配置 Cloudflare 固定隧道："
+        local default_host=""
+        has_valid_acme && default_host="tunnel.$(acme_domain)"
+        sni=$(ui_input "固定隧道域名：" "$default_host" "tunnel.example.com") || return 0
+        valid_domain "$sni" || { ui_error "域名格式无效：$sni"; return 1; }
+        named_token=$(gum input --password --prompt "Cloudflare Tunnel Token： " --prompt.foreground 212) || return 0
+        [[ -n "$named_token" ]] || { ui_error "Token 不能为空"; return 1; }
+        preferred=$(ui_input "优选域名/IP（留空直接用 ${sni}）：" "" "可选") || return 0
+        address=${preferred:-$sni}
+        port=$(random_port)
+        named_sni=$sni
+        named_port=$port
+        path="/$(random_hex 6)"
+        uuid=$("$XRAY_BIN" uuid)
+        tips+=("固定隧道：请在 Cloudflare Zero Trust Published Application 配置 Hostname=${named_sni} -> http://127.0.0.1:${named_port}。")
+        ;;
+
+      tuic|anytls|hysteria2)
+        port=$(random_port)
+        address=$public_ip
+        if has_valid_acme; then
+          tls_mode="acme"
+          sni=$(acme_domain)
+        else
+          ensure_self_signed_cert || { ui_error "生成自签证书失败"; return 1; }
+          tls_mode="self"
+          sni=$SELF_SNI
+          [[ "$t" == "hysteria2" ]] && cert_sha256=$(cert_sha256_pin "$SELF_CERT")
+        fi
+        [[ "$t" == "tuic" ]] && uuid=$("$SING_BOX_BIN" generate uuid)
+        password=$(random_hex 16)
+        ;;
+    esac
+
+    if [[ "$t" == "tuic" || "$t" == "anytls" || "$t" == "hysteria2" ]]; then
+      node_json=$(jq -n \
+        --arg type "$t" --argjson port "$port" --arg address "$address" --argjson warp "$warp" \
+        --arg uuid "$uuid" --arg password "$password" --arg sni "$sni" \
+        --arg tls_mode "$tls_mode" --arg cert_sha256 "$cert_sha256" '
+        {
+          core: "sing-box", type: $type, port: $port, address: $address, warp: $warp,
+          uuid: $uuid, password: $password, sni: $sni,
+          tls_mode: $tls_mode, cert_sha256: $cert_sha256
+        }')
+    else
+      node_json=$(jq -n \
+        --arg type "$t" --argjson port "$port" --arg address "$address" --argjson warp "$warp" \
+        --arg uuid "$uuid" --arg sni "$sni" --arg path "$path" \
+        --arg private_key "$priv" --arg public_key "$pub" --arg short_id "$sid" \
+        --arg preferred_address "$preferred" '
+        {
+          core: "xray", type: $type, port: $port, address: $address, warp: $warp,
+          uuid: $uuid, sni: $sni, path: $path,
+          private_key: $private_key, public_key: $public_key, short_id: $short_id,
+          decryption: "none", encryption: "none", preferred_address: $preferred_address
+        }')
+    fi
+    nodes_set "$t" "$node_json"
+  done
+
+  # 统一应用各内核配置与隧道服务
+  if (( need_xray )); then
+    apply_core xray || return 1
+  fi
+  if (( need_sb )); then
+    apply_core sing-box || return 1
+  fi
+  if [[ -n "$quick_port" ]]; then
+    setup_quick_tunnel_service "$quick_port" || return 1
+  fi
+  if [[ -n "$named_token" ]]; then
+    setup_named_tunnel_service "$named_token" || return 1
+  fi
+
+  # ---- 完成展示 ----
+  show_all_nodes
+  if [[ ${#tips[@]} -gt 0 ]]; then
+    local tip
+    gum style --foreground 214 --bold "后续配置提醒："
+    for tip in "${tips[@]}"; do
+      printf '  • %s\n' "$tip"
+    done
+    printf '\n'
+  fi
+  gum style --faint "部署完成！后续随时运行 rb 即可打开管理菜单。"
+  ui_pause
 }
 
 # ==============================================================================
 # 主菜单与入口
 # ==============================================================================
+
+update_rainbow() {
+  ui_title "更新脚本"
+  local tmp
+  tmp=$(mktemp)
+  if ! run_spin "正在下载最新脚本..." curl --retry 3 -fsSL "$RAINBOW_URL" -o "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! bash -n "$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    ui_error "下载的脚本语法校验失败，已放弃更新。"
+    return 1
+  fi
+  if [[ -f "$RAINBOW_BIN" ]] && cmp -s "$tmp" "$RAINBOW_BIN"; then
+    rm -f "$tmp"
+    ui_info "当前已是最新版本，无需更新。"
+    return 0
+  fi
+  install -d -m 0755 "$(dirname "$RAINBOW_BIN")"
+  install -m 0755 "$tmp" "$RAINBOW_BIN"
+  rm -f "$tmp"
+  ui_info "脚本已更新，正在重新启动..."
+  sleep 1
+  exec "$RAINBOW_BIN"
+}
 
 show_status_bar() {
   local xray_st="未装" sb_st="未装" acme_st="未配置" count
@@ -1383,6 +1663,15 @@ main_menu() {
   ensure_gum
   install_rb_command
 
+  if [[ $(nodes_read | jq 'length') -eq 0 ]]; then
+    ui_title "欢迎使用 Rainbow"
+    gum style --faint "当前尚未搭建任何节点，可通过快速引导按步骤完成证书与节点部署。"
+    printf '\n'
+    if ui_confirm "是否启动快速部署引导？（选否直接进入主菜单）" true; then
+      onboarding_wizard || true
+    fi
+  fi
+
   while true; do
     ui_title "主菜单"
     show_status_bar
@@ -1394,6 +1683,7 @@ main_menu() {
       "切换节点 WARP 出口" \
       "卸载节点" \
       "证书管理" \
+      "更新脚本" \
       "一键卸载" \
       "退出") || exit 0
 
@@ -1404,6 +1694,7 @@ main_menu() {
       "切换节点 WARP 出口") manage_warp_switch || true; ui_pause ;;
       "卸载节点")           manage_remove_nodes || true; ui_pause ;;
       "证书管理")           manage_tls ;;
+      "更新脚本")           update_rainbow || true; ui_pause ;;
       "一键卸载")           uninstall_rainbow ;;
       "退出")               exit 0 ;;
     esac

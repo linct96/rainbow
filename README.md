@@ -16,6 +16,8 @@ bash <(curl -Ls https://raw.githubusercontent.com/linct96/rainbow/main/rainbow.s
 rb
 ```
 
+> **jq 版本要求：** 需要 jq 1.5 或更新版本，且须启用正则支持（Oniguruma）。脚本只检查 `jq` 是否存在，不检查版本或自动升级；可用 `jq --version` 查看当前版本。
+
 ## 支持的协议
 
 ### Xray
@@ -34,6 +36,7 @@ rb
 
 ## 主要功能
 
+- **首次运行线性引导**：当尚未搭建任何节点时，自动提示进入 3 步快速引导（配置 ACME 证书 -> 多选协议 -> 自动默认参数一键部署并汇总输出全部链接），无需研究菜单顺序。
 - **按需安装**：仅在搭建对应协议或开启 WARP / ACME / Tunnel 时才下载安装 `xray`、`sing-box`、`wgcf`、`lego`、`cloudflared`。
 - **单数据源驱动**：所有节点状态保存在 `/root/rainbow/nodes.json`，增删节点或切换 WARP 时自动重新渲染配置、校验并重启服务。
 - **一键切换 WARP**：通过多选菜单直接勾选/取消各节点的 WARP 出站，无需重建节点。
