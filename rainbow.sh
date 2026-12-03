@@ -79,12 +79,30 @@ ui_choose() {
   gum choose --header "$header" --cursor.foreground 212 --selected.foreground 212 "$@"
 }
 
+ui_choose_multi() {
+  local header=$1; shift
+  gum choose --no-limit \
+    --header "$header" \
+    --cursor-prefix "[ ] " \
+    --selected-prefix "[✓] " \
+    --unselected-prefix "[ ] " \
+    --cursor.foreground 212 \
+    --selected.foreground 42 \
+    "$@"
+}
+
 ui_input() {
-  local prompt=$1 default=${2:-} placeholder=${3:-}
-  local -a args=(--prompt "$prompt " --prompt.foreground 212)
+  local -a args=()
+  if [[ $1 == --password ]]; then
+    args+=(--password)
+    shift
+  fi
+  local prompt=$1 default=${2:-} placeholder=${3:-} value
+  args+=(--prompt "$prompt " --prompt.foreground 212)
   [[ -n "$default" ]] && args+=(--value "$default")
   [[ -n "$placeholder" ]] && args+=(--placeholder "$placeholder")
-  gum input "${args[@]}"
+  value=$(gum input "${args[@]}") || return
+  trim_whitespace "$value" && printf '\n'
 }
 
 ui_confirm() {
@@ -750,8 +768,7 @@ configure_acme_interactive() {
     return 1
   fi
 
-  token=$(gum input --password --prompt "Cloudflare API Token： " --prompt.foreground 212 \
-    --placeholder "需 Zone:Read 与 DNS:Edit 权限") || return 1
+  token=$(ui_input --password "Cloudflare API Token：" "" "需 Zone:Read 与 DNS:Edit 权限") || return 1
   [[ -n "$token" ]] || { ui_error "Token 不能为空"; return 1; }
 
   ensure_lego || return 1
@@ -2084,8 +2101,7 @@ manage_remove_nodes() {
   done <<<"$keys"
 
   local chosen
-  chosen=$(gum choose --no-limit --cursor.foreground 212 --selected.foreground 212 \
-    --header "空格勾选要删除的节点，回车确认（Esc 取消）：" "${options[@]}") || return 0
+  chosen=$(ui_choose_multi "空格勾选要删除的节点，回车确认（Esc 取消）：" "${options[@]}") || return 0
   [[ -n "$chosen" ]] || return 0
 
   ui_confirm "确认删除选中的节点？" false || return 0
@@ -2143,7 +2159,7 @@ deploy_protocol_options() {
     printf '%s\n' \
       "tunnel-quick  |  Cloudflare 临时隧道（免域名穿透，测试用）" \
       "tunnel-named  |  Cloudflare 固定隧道（自有域名穿透）"
-  )
+  ) | LC_ALL=C sort -k1,1
 }
 
 deploy_nodes_interactive() {
@@ -2164,9 +2180,7 @@ deploy_nodes_interactive() {
     [[ -n "$line" ]] && proto_options+=("$line")
   done < <(deploy_protocol_options)
 
-  chosen=$(gum choose --no-limit --cursor.foreground 212 --selected.foreground 212 \
-    --header "空格勾选要搭建的协议（可多选），回车继续（Esc 返回主菜单）：" \
-    "${proto_options[@]}") || return 0
+  chosen=$(ui_choose_multi "空格勾选要搭建的协议（可多选），回车继续（Esc 返回主菜单）：" "${proto_options[@]}") || return 0
   if [[ -z "$chosen" ]]; then
     ui_warn "未选择任何节点。"
     return 0
@@ -2327,7 +2341,7 @@ deploy_nodes_interactive() {
         fi
         sni=$(ui_input "固定隧道域名：" "$default_host" "tunnel.example.com") || return 0
         valid_domain "$sni" || { ui_error "域名格式无效：$sni"; return 1; }
-        named_token=$(gum input --password --prompt "Cloudflare Tunnel Token： " --prompt.foreground 212) || return 0
+        named_token=$(ui_input --password "Cloudflare Tunnel Token：") || return 0
         [[ -n "$named_token" ]] || { ui_error "Token 不能为空"; return 1; }
         preferred=$(prompt_optional_address "优选域名/IP（留空直接用 ${sni}）：" "" "可选") || return 0
         port=$(random_port "$draft_nodes")
@@ -2439,7 +2453,6 @@ onboarding_wizard() {
   fi
   while true; do
     input_prefix=$(ui_input "$prefix_prompt" "$input_default" "例如 jp、sg、us1") || return 0
-    input_prefix=$(trim_whitespace "$input_prefix")
     if [[ -z "$input_prefix" ]]; then
       if [[ -n "$current_prefix" ]]; then
         break
@@ -2633,7 +2646,6 @@ manage_node_prefix() {
       "修改节点前缀")
         local new_prefix
         new_prefix=$(ui_input "节点前缀名称：" "$current" "${def_prefix:-例如 sg-oracle}") || continue
-        new_prefix=$(trim_whitespace "$new_prefix")
         if [[ -z "$new_prefix" ]]; then
           ui_warn "节点前缀不能为空（如需恢复主机名请选择「恢复默认主机名」）"
           ui_pause

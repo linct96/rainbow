@@ -92,14 +92,33 @@ systemctl() {
   fi
 }
 
+printf '==> 交互输入去除首尾空白\n'
+printf '%s\n' $' \t/path  with-space \t' $' \t ' > "$tmp/input"
+assert_eq '/path  with-space' "$(ui_input '路径：')" "保留输入中间空格"
+blank_input=$(ui_input '可选：')
+assert_eq '' "$blank_input" "全空白输入视为空值"
+if ui_input '取消输入：' >/dev/null; then
+  echo "取消输入不应视为提交空值" >&2
+  exit 1
+fi
+
+printf '==> 协议菜单按 key 排序\n'
+assert_eq $'anytls\nhysteria2\ntcp\ntuic\ntunnel-named\ntunnel-quick\nxhttp' \
+  "$(deploy_protocol_options | awk '{print $1}')" "无 ACME 证书时按 key 排序"
+
 printf '==> 首次引导、批量搭建与分享\n'
 PUBLIC_IPV4='198.51.100.10'
 protocols='tcp;xhttp;xhttp-h2;xhttp-h3;ws;tunnel-quick;tunnel-named;tuic;anytls;hysteria2'
 printf '%s\n' "$protocols" > "$tmp/choose"
-printf '%s\n' 'jp' 'jp-ws' '' '' 'jp-tunnel.example.com' 'test-token' '' > "$tmp/input"
+printf '%s\n' ' jp ' ' jp-ws ' '  ' '' ' jp-tunnel.example.com ' ' test-token ' '' > "$tmp/input"
 onboarding_wizard </dev/null > "$tmp/deployed"
 assert_eq jp "$(node_host_prefix)" "首次引导保存节点前缀"
+assert_eq 'test-token' "$(<"$CF_NAMED_TOKEN")" "固定隧道 Token 去除首尾空白"
 assert_eq '10' "$(nodes_read | jq length)" "部署十种当前协议"
+deploy_protocol_options > "$tmp/protocol-options"
+assert_eq $'anytls\nhysteria2\ntcp\ntuic\ntunnel-named\ntunnel-quick\nws\nxhttp\nxhttp-h2\nxhttp-h3' \
+  "$(awk '{print $1}' "$tmp/protocol-options")" "有 ACME 证书时按 key 排序"
+assert_eq 10 "$(grep -c ' \[已搭建\]$' "$tmp/protocol-options")" "排序后保留已搭建标记"
 assert_eq '7' "$(jq '.inbounds | length' "$XRAY_CONFIG")" "Xray 入站"
 assert_eq '["anytls","hysteria2","tuic"]' "$(jq -c '[.inbounds[].type] | sort' "$SING_BOX_CONFIG")" "sing-box 入站"
 assert_eq '["h2","h3"]' "$(jq -c '[.inbounds[].streamSettings.tlsSettings.alpn[]?] | sort' "$XRAY_CONFIG")" "XHTTP TLS 使用对应 ALPN"
@@ -116,7 +135,7 @@ expect_link "$tmp/links" '^vless://[^@]+@jp-tunnel\.example\.com:443\?.*#jp-TUNN
 
 printf '==> 编辑 WS 并保存（验证回源与优选提示）\n'
 printf '%s\n' 'ws' '客户端 CF 端口' '2053' '监听端口' '优选域名/IP' '保存并应用' > "$tmp/choose"
-printf '%s\n' '55001' '2001:db8::1' > "$tmp/input"
+printf '%s\n' ' 55001 ' ' 2001:db8::1 ' > "$tmp/input"
 manage_edit_node </dev/null > "$tmp/edited"
 assert_eq '[55001,2053,false]' "$(nodes_read | jq -c '.ws | [.port, .client_port, has("address")]')" "WS 源站与客户端端口独立"
 assert_eq 55001 "$(jq -r '.inbounds[] | select(.tag=="rainbow-ws") | .port' "$XRAY_CONFIG")" "编辑后应用 WS 源站端口"
@@ -133,8 +152,9 @@ expect_link "$tmp/edited_ws_pref" '1\. 优选地址：已切换为 cf\.only\.exa
 
 printf '==> 仅编辑 WS 路径时不应输出 CF 提醒\n'
 printf '%s\n' 'ws' 'WebSocket 路径' '保存并应用' > "$tmp/choose"
-printf '%s\n' '/newpath' > "$tmp/input"
+printf '%s\n' ' /newpath ' > "$tmp/input"
 manage_edit_node </dev/null > "$tmp/edited_ws_path"
+assert_eq '/newpath' "$(nodes_read | jq -r '.ws.path')" "WebSocket 路径去除首尾空白"
 expect_absent "$tmp/edited_ws_path" 'Origin Rule|DNS|优选地址'
 
 printf '==> 编辑 XHTTP H2 开启 Cloudflare CDN、修改域名与切回直连\n'
