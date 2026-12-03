@@ -128,8 +128,8 @@ random_hex() {
 }
 
 random_port() {
-  local used port
-  used=$(nodes_read | jq -r '.[].port // empty' 2>/dev/null || true)
+  local nodes_json=${1:-$(nodes_read)} used port
+  used=$(jq -r '.[].port // empty' <<<"$nodes_json" 2>/dev/null || true)
   for _ in $(seq 1 40); do
     port=$(( (RANDOM % 40000) + 20000 ))
     if ! printf '%s\n' "$used" | grep -qx "$port" \
@@ -498,8 +498,18 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
-  systemctl daemon-reload
-  systemctl enable --now "$ACME_TIMER" >/dev/null 2>&1
+  systemctl daemon-reload && systemctl enable --now "$ACME_TIMER" >/dev/null 2>&1
+}
+
+restart_active_cores() {
+  local failed=0
+  if systemctl is-active --quiet "$XRAY_SERVICE"; then
+    systemctl restart "$XRAY_SERVICE" || failed=1
+  fi
+  if systemctl is-active --quiet "$SING_BOX_SERVICE"; then
+    systemctl restart "$SING_BOX_SERVICE" || failed=1
+  fi
+  return "$failed"
 }
 
 acme_renew() {
@@ -507,7 +517,7 @@ acme_renew() {
   domain=$(acme_domain) || return 1
   [[ -x "$LEGO_BIN" && -s "$ACME_TOKEN_FILE" && -n "$domain" ]] || return 1
   CF_DNS_API_TOKEN_FILE="$ACME_TOKEN_FILE" "$LEGO_BIN" renew \
-    --days 30 --dns cloudflare --domains "$domain" --domains "*.$domain" --path "$ACME_DATA"
+    --days 30 --dns cloudflare --domains "$domain" --domains "*.$domain" --path "$ACME_DATA" || return 1
   src_cert="$ACME_DATA/certificates/${domain}.crt"
   src_key="$ACME_DATA/certificates/${domain}.key"
   [[ -s "$src_cert" && -s "$src_key" ]] || return 1
@@ -517,44 +527,98 @@ acme_renew() {
   fi
   install -m 0644 "$src_cert" "$ACME_CERT"
   install -m 0600 "$src_key" "$ACME_KEY"
-  systemctl is-active --quiet "$XRAY_SERVICE" && systemctl restart "$XRAY_SERVICE" || true
-  systemctl is-active --quiet "$SING_BOX_SERVICE" && systemctl restart "$SING_BOX_SERVICE" || true
+  if ! restart_active_cores; then
+    ui_error "ACME 证书已续期保存，但部分服务重启失败，请检查：systemctl status ${XRAY_SERVICE} ${SING_BOX_SERVICE}"
+    return 1
+  fi
   ui_info "ACME 证书已续期并重载服务"
 }
 
+acme_dependent_nodes() {
+  nodes_read | jq -r '
+    to_entries[]
+    | select(.key == "xhttp-h3" or .key == "ws" or .value.tls_mode == "acme")
+    | .key
+  '
+}
+
+# 检查指定根域名（含一级泛域名）是否覆盖所有依赖 ACME 证书的现有节点
+acme_domain_covers_nodes() {
+  local domain=$1
+  nodes_read | jq -e --arg d "$domain" '
+    [to_entries[]
+     | select(.key == "xhttp-h3" or .key == "ws" or .value.tls_mode == "acme")
+     | .value.sni // ""]
+    | all(
+        . == $d
+        or (endswith("." + $d)
+            and (.[0 : (length - ($d | length) - 1)] | (length > 0 and (contains(".") | not))))
+      )
+  ' >/dev/null 2>&1
+}
+
 configure_acme_interactive() {
-  local domain token src_cert src_key
-  domain=$(ui_input "根域名：" "$(acme_domain || true)" "example.com") || return 1
+  local domain default_domain="" token tmp_token src_cert src_key
+  default_domain=$(acme_domain || true)
+  domain=$(ui_input "根域名：" "$default_domain" "example.com") || return 1
   domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]' | sed 's/\.$//')
   valid_domain "$domain" || { ui_error "域名格式无效：$domain"; return 1; }
+
+  if ! acme_domain_covers_nodes "$domain"; then
+    local dep_keys dep_key dep_list=""
+    dep_keys=$(acme_dependent_nodes)
+    while IFS= read -r dep_key; do
+      [[ -n "$dep_key" ]] || continue
+      dep_list+="${dep_list:+、}$(node_type_title "$dep_key")"
+    done <<<"$dep_keys"
+    ui_error "以下现有节点使用的域名不被 ${domain} / *.${domain} 覆盖：${dep_list}"
+    ui_warn "同域名可直接更新证书或更换 Token；如需更换根域名，请先执行「移除 ACME 证书」或卸载上述节点后再申请。"
+    return 1
+  fi
+
   token=$(gum input --password --prompt "Cloudflare API Token： " --prompt.foreground 212 \
     --placeholder "需 Zone:Read 与 DNS:Edit 权限") || return 1
   [[ -n "$token" ]] || { ui_error "Token 不能为空"; return 1; }
 
   ensure_lego || return 1
   install -d -m 0700 "$ACME_HOME" "$ACME_DATA" "$(dirname "$ACME_CERT")"
-  printf '%s\n' "$token" > "$ACME_TOKEN_FILE"
-  chmod 0600 "$ACME_TOKEN_FILE"
+  tmp_token=$(mktemp)
+  chmod 0600 "$tmp_token"
+  printf '%s\n' "$token" > "$tmp_token"
 
-  run_spin "正在向 Let's Encrypt 申请 ${domain} 与 *.${domain} 证书..." \
-    env CF_DNS_API_TOKEN_FILE="$ACME_TOKEN_FILE" "$LEGO_BIN" run \
-      --accept-tos --server letsencrypt --dns cloudflare \
-      --domains "$domain" --domains "*.$domain" --path "$ACME_DATA" || return 1
+  if ! run_spin "正在向 Let's Encrypt 申请 ${domain} 与 *.${domain} 证书..." \
+      env CF_DNS_API_TOKEN_FILE="$tmp_token" "$LEGO_BIN" run \
+        --accept-tos --server letsencrypt --dns cloudflare \
+        --domains "$domain" --domains "*.$domain" --path "$ACME_DATA"; then
+    rm -f "$tmp_token"
+    return 1
+  fi
 
   src_cert="$ACME_DATA/certificates/${domain}.crt"
   src_key="$ACME_DATA/certificates/${domain}.key"
-  [[ -s "$src_cert" && -s "$src_key" ]] || { ui_error "未生成有效的证书文件"; return 1; }
-  install -m 0644 "$src_cert" "$ACME_CERT"
-  install -m 0600 "$src_key" "$ACME_KEY"
-  printf '%s\n' "$domain" > "$TLS_DOMAIN_FILE"
-  if ! has_valid_acme; then
-    rm -f "$ACME_CERT" "$ACME_KEY" "$TLS_DOMAIN_FILE"
-    ui_error "证书校验失败，未生效"
+  if [[ ! -s "$src_cert" || ! -s "$src_key" ]] \
+    || ! openssl x509 -in "$src_cert" -noout -checkend 0 >/dev/null 2>&1; then
+    rm -f "$tmp_token"
+    ui_error "未生成有效的证书文件，已保留原有证书与配置"
     return 1
   fi
-  install_acme_timer
-  systemctl is-active --quiet "$XRAY_SERVICE" && systemctl restart "$XRAY_SERVICE" || true
-  systemctl is-active --quiet "$SING_BOX_SERVICE" && systemctl restart "$SING_BOX_SERVICE" || true
+
+  install -m 0644 "$src_cert" "$ACME_CERT"
+  install -m 0600 "$src_key" "$ACME_KEY"
+  install -m 0600 "$tmp_token" "$ACME_TOKEN_FILE"
+  rm -f "$tmp_token"
+  printf '%s\n' "$domain" > "$TLS_DOMAIN_FILE"
+  local timer_ok=1
+  install_acme_timer || timer_ok=0
+  if ! restart_active_cores; then
+    ui_warn "ACME 证书已保存，但部分服务重启失败，请手动检查：systemctl status ${XRAY_SERVICE} ${SING_BOX_SERVICE}"
+    (( timer_ok )) || ui_warn "自动续期定时器启用失败，请手动检查：systemctl status ${ACME_TIMER}"
+    return 1
+  fi
+  if (( ! timer_ok )); then
+    ui_warn "ACME 证书已配置并生效，但自动续期定时器启用失败，请手动检查：systemctl status ${ACME_TIMER}"
+    return 1
+  fi
   ui_info "ACME 证书配置成功，已开启每日自动续期"
 }
 
@@ -599,9 +663,14 @@ manage_tls() {
           (.key != "xhttp-h3") and (.key != "ws") and (.value.tls_mode != "acme")
         ))')
         nodes_write "$next"
-        apply_core_if_installed xray || true
-        apply_core_if_installed sing-box || true
-        ui_info "ACME 证书及依赖节点已移除"
+        local apply_failed=0
+        apply_core_if_installed xray || apply_failed=1
+        apply_core_if_installed sing-box || apply_failed=1
+        if (( apply_failed )); then
+          ui_warn "ACME 证书及依赖节点记录已移除，但部分内核配置应用失败，请检查服务状态。"
+        else
+          ui_info "ACME 证书及依赖节点已移除"
+        fi
         ui_pause
         ;;
       "返回主菜单")
@@ -874,23 +943,79 @@ render_node_uri() {
 
 apply_core() {
   local core=$1
+  local home cfg svc label tmp_dir tmp_cfg backup_cfg="" was_active=0
+  local -a check_cmd=()
+
   if [[ "$core" == "xray" ]]; then
-    install -d -m 0755 "$XRAY_HOME"
-    render_xray_config > "$XRAY_CONFIG"
-    "$XRAY_BIN" run -test -config "$XRAY_CONFIG" >/dev/null || {
-      ui_error "Xray 配置校验失败"
-      return 1
-    }
-    run_spin "正在重启 Xray..." systemctl restart "$XRAY_SERVICE"
+    home=$XRAY_HOME
+    cfg=$XRAY_CONFIG
+    svc=$XRAY_SERVICE
+    label="Xray"
+    check_cmd=("$XRAY_BIN" run -test -config)
   else
-    install -d -m 0755 "$SING_BOX_HOME"
-    render_sing_box_config > "$SING_BOX_CONFIG"
-    "$SING_BOX_BIN" check -c "$SING_BOX_CONFIG" >/dev/null || {
-      ui_error "sing-box 配置校验失败"
-      return 1
-    }
-    run_spin "正在重启 sing-box..." systemctl restart "$SING_BOX_SERVICE"
+    home=$SING_BOX_HOME
+    cfg=$SING_BOX_CONFIG
+    svc=$SING_BOX_SERVICE
+    label="sing-box"
+    check_cmd=("$SING_BOX_BIN" check -c)
   fi
+
+  install -d -m 0755 "$home" || return 1
+  tmp_dir=$(mktemp -d "${home}/.apply.XXXXXX") || return 1
+  tmp_cfg="${tmp_dir}/config.json"
+
+  if [[ "$core" == "xray" ]]; then
+    if ! render_xray_config > "$tmp_cfg"; then
+      rm -rf "$tmp_dir"
+      ui_error "${label} 配置生成失败"
+      return 1
+    fi
+  else
+    if ! render_sing_box_config > "$tmp_cfg"; then
+      rm -rf "$tmp_dir"
+      ui_error "${label} 配置生成失败"
+      return 1
+    fi
+  fi
+
+  if ! "${check_cmd[@]}" "$tmp_cfg" >/dev/null; then
+    rm -rf "$tmp_dir"
+    ui_error "${label} 配置校验失败"
+    return 1
+  fi
+
+  if systemctl is-active --quiet "$svc" 2>/dev/null; then
+    was_active=1
+  fi
+
+  if [[ -f "$cfg" ]]; then
+    backup_cfg="${tmp_dir}/config.bak.json"
+    cp -p "$cfg" "$backup_cfg" || { rm -rf "$tmp_dir"; return 1; }
+  fi
+
+  if ! chmod 0600 "$tmp_cfg" || ! mv -f "$tmp_cfg" "$cfg"; then
+    rm -rf "$tmp_dir"
+    ui_error "${label} 配置文件写入失败"
+    return 1
+  fi
+
+  if ! run_spin "正在重启 ${label}..." systemctl restart "$svc"; then
+    if [[ -n "$backup_cfg" ]]; then
+      mv -f "$backup_cfg" "$cfg"
+      if (( was_active )); then
+        if ! systemctl restart "$svc" >/dev/null 2>&1; then
+          ui_warn "${label} 已恢复旧配置文件，但重启原服务失败，请手动检查：systemctl status ${svc}"
+        fi
+      fi
+    else
+      rm -f "$cfg"
+    fi
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+
+  rm -rf "$tmp_dir"
+  return 0
 }
 
 apply_core_if_installed() {
@@ -899,6 +1024,69 @@ apply_core_if_installed() {
     apply_core xray
   elif [[ "$core" == "sing-box" && -x "$SING_BOX_BIN" ]]; then
     apply_core sing-box
+  fi
+}
+
+# 尝试应用受影响的内核配置；若任一内核失败，回滚 nodes.json 与已应用的内核
+apply_cores_with_rollback() {
+  local orig_nodes=$1 need_xray=$2 need_sb=$3
+  local applied_xray=0
+
+  if (( need_xray )); then
+    if apply_core xray; then
+      applied_xray=1
+    else
+      nodes_write "$orig_nodes"
+      return 1
+    fi
+  fi
+
+  if (( need_sb )); then
+    if ! apply_core sing-box; then
+      nodes_write "$orig_nodes"
+      if (( applied_xray )); then
+        apply_core xray || ui_warn "已恢复节点记录，但回滚 Xray 配置失败，请手动检查：systemctl status ${XRAY_SERVICE}"
+      fi
+      return 1
+    fi
+  fi
+
+  return 0
+}
+
+save_and_apply_node() {
+  local key=$1 core=$2 draft_json=$3 orig_json=$4
+  local old_port new_port unit_file unit_bak=""
+  old_port=$(jq -r '.port // empty' <<<"$orig_json")
+  new_port=$(jq -r '.port // empty' <<<"$draft_json")
+  unit_file="$SYSTEMD_DIR/${CF_QUICK_SERVICE}.service"
+
+  nodes_set "$key" "$draft_json"
+  if ! apply_core "$core"; then
+    nodes_set "$key" "$orig_json"
+    return 1
+  fi
+
+  if [[ "$key" == "tunnel-quick" && "$new_port" != "$old_port" ]]; then
+    if [[ -f "$unit_file" ]]; then
+      unit_bak=$(mktemp)
+      cp "$unit_file" "$unit_bak"
+    fi
+    if ! setup_quick_tunnel_service "$new_port"; then
+      nodes_set "$key" "$orig_json"
+      apply_core "$core" || ui_warn "已恢复节点记录，但回滚 Xray 配置失败，请手动检查：systemctl status ${XRAY_SERVICE}"
+      if [[ -n "$unit_bak" ]]; then
+        install -m 0644 "$unit_bak" "$unit_file"
+        rm -f "$unit_bak"
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl restart "$CF_QUICK_SERVICE" >/dev/null 2>&1 || true
+      else
+        rm -f "$unit_file"
+        systemctl daemon-reload >/dev/null 2>&1 || true
+      fi
+      return 1
+    fi
+    [[ -n "$unit_bak" ]] && rm -f "$unit_bak"
   fi
 }
 
@@ -1312,9 +1500,7 @@ manage_edit_node() {
         if [[ $(jq -r '.warp' <<<"$draft_json") == "true" ]]; then
           ensure_warp || { ui_pause; continue; }
         fi
-        nodes_set "$key" "$draft_json"
-        if ! apply_core "$core"; then
-          nodes_set "$key" "$orig_json"
+        if ! save_and_apply_node "$key" "$core" "$draft_json" "$orig_json"; then
           ui_error "应用失败，已恢复原节点配置。"
           ui_pause
           continue
@@ -1323,7 +1509,6 @@ manage_edit_node() {
         local new_port
         new_port=$(jq -r '.port' <<<"$draft_json")
         if [[ "$type" == "tunnel-quick" && "$new_port" != "$old_port" ]]; then
-          setup_quick_tunnel_service "$new_port" || return 1
           draft_json=$(nodes_read | jq -c '.["tunnel-quick"]')
         elif [[ "$type" == "tunnel-named" && "$new_port" != "$old_port" ]]; then
           ui_warn "本地回源端口已变更，请同步更新 Cloudflare Published Application 为：http://127.0.0.1:${new_port}"
@@ -1341,6 +1526,47 @@ manage_edit_node() {
         ;;
     esac
   done
+}
+
+remove_nodes_by_keys() {
+  local del_keys=$1
+  local orig_nodes del_json need_xray=0 need_sb=0 key core
+  orig_nodes=$(nodes_read)
+  del_json=$(printf '%s\n' "$del_keys" | jq -R 'select(length > 0)' | jq -s .)
+
+  while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    core=$(jq -r --arg k "$key" '.[$k].core // ""' <<<"$orig_nodes")
+    if [[ "$core" == "xray" && -x "$XRAY_BIN" ]]; then
+      need_xray=1
+    elif [[ "$core" == "sing-box" && -x "$SING_BOX_BIN" ]]; then
+      need_sb=1
+    fi
+  done <<<"$del_keys"
+
+  nodes_delete "$del_json"
+
+  if ! apply_cores_with_rollback "$orig_nodes" "$need_xray" "$need_sb"; then
+    ui_error "删除失败：内核配置应用失败，已恢复原节点配置。"
+    return 1
+  fi
+
+  while IFS= read -r key; do
+    case "$key" in
+      tunnel-quick)
+        systemctl disable --now "$CF_QUICK_SERVICE" >/dev/null 2>&1 || true
+        rm -f "$SYSTEMD_DIR/${CF_QUICK_SERVICE}.service" "$CF_QUICK_LOG"
+        systemctl daemon-reload || true
+        ;;
+      tunnel-named)
+        systemctl disable --now "$CF_NAMED_SERVICE" >/dev/null 2>&1 || true
+        rm -f "$SYSTEMD_DIR/${CF_NAMED_SERVICE}.service" "$CF_NAMED_TOKEN"
+        systemctl daemon-reload || true
+        ;;
+    esac
+  done <<<"$del_keys"
+
+  return 0
 }
 
 manage_remove_nodes() {
@@ -1369,28 +1595,9 @@ manage_remove_nodes() {
 
   ui_confirm "确认删除选中的节点？" false || return 0
 
-  local del_keys del_json
+  local del_keys
   del_keys=$(printf '%s\n' "$chosen" | awk '{print $1}')
-  del_json=$(printf '%s\n' "$del_keys" | jq -R . | jq -s .)
-  nodes_delete "$del_json"
-
-  while IFS= read -r key; do
-    case "$key" in
-      tunnel-quick)
-        systemctl disable --now "$CF_QUICK_SERVICE" >/dev/null 2>&1 || true
-        rm -f "$SYSTEMD_DIR/${CF_QUICK_SERVICE}.service" "$CF_QUICK_LOG"
-        systemctl daemon-reload || true
-        ;;
-      tunnel-named)
-        systemctl disable --now "$CF_NAMED_SERVICE" >/dev/null 2>&1 || true
-        rm -f "$SYSTEMD_DIR/${CF_NAMED_SERVICE}.service" "$CF_NAMED_TOKEN"
-        systemctl daemon-reload || true
-        ;;
-    esac
-  done <<<"$del_keys"
-
-  apply_core_if_installed xray || true
-  apply_core_if_installed sing-box || true
+  remove_nodes_by_keys "$del_keys" || return 1
   ui_info "选中节点已删除"
 }
 
@@ -1531,13 +1738,17 @@ deploy_nodes_interactive() {
     fi
   done
 
+  local orig_nodes draft_nodes
+  orig_nodes=$(nodes_read)
+  draft_nodes=$orig_nodes
+
   for t in "${selected_types[@]}"; do
     local port client_port=0 address sni="" path="" uuid="" password="" priv="" pub="" sid=""
     local preferred="" tls_mode="" cert_sha256="" node_json
 
     case "$t" in
       tcp|xhttp)
-        port=$(random_port)
+        port=$(random_port "$draft_nodes")
         address=$public_ip
         sni=$reality_sni
         [[ "$t" == "xhttp" ]] && path="/$(random_hex 6)"
@@ -1550,7 +1761,7 @@ deploy_nodes_interactive() {
         ;;
 
       xhttp-h3)
-        port=$(random_port)
+        port=$(random_port "$draft_nodes")
         sni="h3.$(acme_domain)"
         address=$sni
         path="/$(random_hex 6)"
@@ -1566,7 +1777,7 @@ deploy_nodes_interactive() {
         valid_domain "$sni" || { ui_error "域名格式无效：$sni"; return 1; }
         preferred=$(ui_input "优选域名/IP（留空直接用 ${sni}）：" "" "可选") || return 0
         address=${preferred:-$sni}
-        port=$(random_port)
+        port=$(random_port "$draft_nodes")
         client_port=443
         path="/$(random_hex 6)"
         uuid=$("$XRAY_BIN" uuid)
@@ -1575,7 +1786,7 @@ deploy_nodes_interactive() {
 
       tunnel-quick)
         ui_info "配置 Cloudflare 临时隧道："
-        port=$(random_port)
+        port=$(random_port "$draft_nodes")
         quick_port=$port
         preferred=$(ui_input "优选域名/IP（留空使用临时域名）：" "" "可选") || return 0
         address=${preferred:-pending.trycloudflare.com}
@@ -1594,7 +1805,7 @@ deploy_nodes_interactive() {
         [[ -n "$named_token" ]] || { ui_error "Token 不能为空"; return 1; }
         preferred=$(ui_input "优选域名/IP（留空直接用 ${sni}）：" "" "可选") || return 0
         address=${preferred:-$sni}
-        port=$(random_port)
+        port=$(random_port "$draft_nodes")
         named_sni=$sni
         named_port=$port
         path="/$(random_hex 6)"
@@ -1603,7 +1814,7 @@ deploy_nodes_interactive() {
         ;;
 
       tuic|anytls|hysteria2)
-        port=$(random_port)
+        port=$(random_port "$draft_nodes")
         address=$public_ip
         if has_valid_acme; then
           tls_mode="acme"
@@ -1643,14 +1854,14 @@ deploy_nodes_interactive() {
           decryption: "none", encryption: "none", preferred_address: $preferred_address
         } + if $client_port > 0 then {client_port: $client_port} else {} end')
     fi
-    nodes_set "$t" "$node_json"
+    draft_nodes=$(jq --arg k "$t" --argjson v "$node_json" '.[$k] = $v' <<<"$draft_nodes")
   done
 
-  if (( need_xray )); then
-    apply_core xray || return 1
-  fi
-  if (( need_sb )); then
-    apply_core sing-box || return 1
+  nodes_write "$draft_nodes"
+
+  if ! apply_cores_with_rollback "$orig_nodes" "$need_xray" "$need_sb"; then
+    ui_error "部署失败：内核配置应用失败，已恢复原节点配置。"
+    return 1
   fi
   if [[ -n "$quick_port" ]]; then
     setup_quick_tunnel_service "$quick_port" || return 1

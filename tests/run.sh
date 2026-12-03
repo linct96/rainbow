@@ -179,6 +179,15 @@ assert_eq "tcp" "$(node_proto ws)" "WS 协议传输层为 tcp"
 assert_eq "udp" "$(node_proto xhttp-h3)" "XHTTP-H3 协议传输层为 udp"
 assert_eq "udp" "$(node_proto hysteria2)" "Hysteria2 协议传输层为 udp"
 
+# 验证依赖 ACME 证书的节点识别与域名覆盖检查（即便旧证书文件不存在也生效）
+acme_deps=$(acme_dependent_nodes | sort | paste -sd ',' -)
+assert_eq "anytls,ws,xhttp-h3" "$acme_deps" "识别依赖 ACME 证书的节点"
+acme_domain_covers_nodes "example.com" \
+  || { echo "同根域名 example.com 应覆盖现有 ACME 节点" >&2; exit 1; }
+if acme_domain_covers_nodes "newdom.org"; then
+  echo "不同根域名 newdom.org 不应覆盖使用 example.com 的现有节点" >&2; exit 1
+fi
+
 # 验证删除全部 WARP 节点后不再生成 WARP 出站
 nodes_delete '["xhttp","tunnel-quick","anytls"]'
 assert_eq "1" "$(render_xray_config | jq '.outbounds | length')" "无 WARP 时 Xray 仅保留 direct"
@@ -202,5 +211,215 @@ printf 'example.com\n' > "$TLS_DOMAIN_FILE"
 opts_with_acme=$(deploy_protocol_options)
 [[ "$opts_with_acme" == *"xhttp-h3 "* && "$opts_with_acme" == *"ws "* ]] \
   || { echo "有 ACME 证书时应列出 H3 与 WS CDN 协议" >&2; exit 1; }
+
+echo "==> 4. 配置原子应用、编辑回滚与删除失败处理测试"
+mkdir -p "$BIN_DIR" "$XRAY_HOME" "$SING_BOX_HOME" "$SYSTEMD_DIR" "$CF_HOME"
+
+MOCK_STATE="$tmp/mock_state"
+mkdir -p "$MOCK_STATE"
+export MOCK_STATE
+
+cat > "$XRAY_BIN" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "run" && "${2:-}" == "-test" && "${3:-}" == "-config" ]]; then
+  cfg=${4:-}
+  printf '%s\n' "$cfg" >> "$MOCK_STATE/xray_checked_paths"
+  [[ "$cfg" == *.json ]] || { echo "Xray test config must end with .json: $cfg" >&2; exit 2; }
+  [[ ! -f "$MOCK_STATE/xray_check_fail" ]] || { echo "mock xray check fail" >&2; exit 1; }
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "$XRAY_BIN"
+
+cat > "$SING_BOX_BIN" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "check" && "${2:-}" == "-c" ]]; then
+  cfg=${3:-}
+  [[ "$cfg" == *.json ]] || { echo "sing-box check config must end with .json: $cfg" >&2; exit 2; }
+  [[ ! -f "$MOCK_STATE/sb_check_fail" ]] || { echo "mock sing-box check fail" >&2; exit 1; }
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "$SING_BOX_BIN"
+
+cat > "$BIN_DIR/systemctl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$MOCK_STATE/systemctl_calls"
+case "${1:-}" in
+  is-active)
+    [[ ! -f "$MOCK_STATE/service_inactive" ]]
+    ;;
+  restart)
+    svc=${2:-}
+    if [[ -f "$MOCK_STATE/restart_fail_once_${svc}" ]]; then
+      rm -f "$MOCK_STATE/restart_fail_once_${svc}"
+      echo "mock restart fail for $svc" >&2
+      exit 1
+    fi
+    if [[ -f "$MOCK_STATE/restart_fail_always_${svc}" ]]; then
+      echo "mock restart always fail for $svc" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+EOF
+chmod +x "$BIN_DIR/systemctl"
+
+# 初始化一组干净的 Xray + sing-box 节点并首次应用成功
+nodes_write '{
+  "tcp": {
+    "core": "xray", "type": "tcp", "port": 20001, "address": "1.2.3.4", "warp": false,
+    "uuid": "11111111-1111-1111-1111-111111111111", "sni": "www.kernel.org",
+    "private_key": "priv1", "public_key": "pub1", "short_id": "a1b2c3d4"
+  },
+  "tunnel-quick": {
+    "core": "xray", "type": "tunnel-quick", "port": 20005, "address": "demo.trycloudflare.com", "warp": false,
+    "uuid": "55555555-5555-5555-5555-555555555555", "sni": "demo.trycloudflare.com", "path": "/qt",
+    "decryption": "none", "encryption": "none", "preferred_address": ""
+  },
+  "tuic": {
+    "core": "sing-box", "type": "tuic", "port": 30001, "address": "1.2.3.4", "warp": false,
+    "uuid": "77777777-7777-7777-7777-777777777777", "password": "pw1", "sni": "rainbow.local",
+    "tls_mode": "self", "cert_sha256": ""
+  }
+}'
+apply_core xray >/dev/null
+apply_core sing-box >/dev/null
+assert_eq "20001" "$(jq -r '.inbounds[] | select(.tag=="rainbow-tcp") | .port' "$XRAY_CONFIG")" "初始 Xray 配置写入成功"
+assert_eq "30001" "$(jq -r '.inbounds[] | select(.tag=="rainbow-tuic") | .listen_port' "$SING_BOX_CONFIG")" "初始 sing-box 配置写入成功"
+checked_path=$(tail -n 1 "$MOCK_STATE/xray_checked_paths")
+[[ "$checked_path" != "$XRAY_CONFIG" ]] \
+  || { echo "apply_core 应先校验临时配置文件，而不是直接校验正式配置" >&2; exit 1; }
+
+# 4.1 编辑节点校验失败：nodes.json 和 Xray 正式配置都应保持旧版本
+orig_tcp=$(nodes_read | jq -c '.tcp')
+bad_tcp=$(jq -c '.port = 29999' <<<"$orig_tcp")
+touch "$MOCK_STATE/xray_check_fail"
+: > "$MOCK_STATE/systemctl_calls"
+if save_and_apply_node tcp xray "$bad_tcp" "$orig_tcp" 2>/dev/null; then
+  echo "校验失败时 save_and_apply_node 不应返回成功" >&2; exit 1
+fi
+rm -f "$MOCK_STATE/xray_check_fail"
+assert_eq "20001" "$(nodes_read | jq -r '.tcp.port')" "校验失败后 nodes.json 应回滚"
+assert_eq "20001" "$(jq -r '.inbounds[] | select(.tag=="rainbow-tcp") | .port' "$XRAY_CONFIG")" "校验失败后正式配置不得被新配置覆盖"
+[[ ! -s "$MOCK_STATE/systemctl_calls" ]] \
+  || { echo "校验失败时不应触发 systemctl restart" >&2; exit 1; }
+
+# 4.2 编辑节点重启失败：nodes.json、正式配置回滚，并重新拉起原服务
+bad_tcp2=$(jq -c '.port = 29998' <<<"$orig_tcp")
+touch "$MOCK_STATE/restart_fail_once_${XRAY_SERVICE}"
+: > "$MOCK_STATE/systemctl_calls"
+if save_and_apply_node tcp xray "$bad_tcp2" "$orig_tcp" >/dev/null 2>&1; then
+  echo "重启失败时 save_and_apply_node 不应返回成功" >&2; exit 1
+fi
+assert_eq "20001" "$(nodes_read | jq -r '.tcp.port')" "重启失败后 nodes.json 应回滚"
+assert_eq "20001" "$(jq -r '.inbounds[] | select(.tag=="rainbow-tcp") | .port' "$XRAY_CONFIG")" "重启失败后 Xray config.json 应回滚为旧配置"
+restart_count=$(grep -c "^restart ${XRAY_SERVICE}$" "$MOCK_STATE/systemctl_calls")
+assert_eq "2" "$restart_count" "重启失败后应使用恢复的旧配置再次重启原服务"
+
+# 4.3 删除节点应用失败：必须返回失败、回滚配置，且不能提前删除 tunnel 服务文件
+printf '[Unit]\nDescription=mock\n' > "$SYSTEMD_DIR/${CF_QUICK_SERVICE}.service"
+printf 'mock log\n' > "$CF_QUICK_LOG"
+touch "$MOCK_STATE/xray_check_fail"
+if remove_nodes_by_keys "tunnel-quick" >/dev/null 2>&1; then
+  echo "内核应用失败时 remove_nodes_by_keys 不应返回成功" >&2; exit 1
+fi
+rm -f "$MOCK_STATE/xray_check_fail"
+assert_eq "true" "$(nodes_read | jq 'has("tunnel-quick")')" "删除失败后 nodes.json 应恢复 tunnel-quick"
+assert_eq "20005" "$(jq -r '.inbounds[] | select(.tag=="rainbow-tunnel-quick") | .port' "$XRAY_CONFIG")" "删除失败后 Xray 配置应保留 tunnel-quick"
+[[ -f "$SYSTEMD_DIR/${CF_QUICK_SERVICE}.service" ]] \
+  || { echo "删除失败后不应移除 tunnel-quick systemd 服务文件" >&2; exit 1; }
+
+# 4.4 跨内核删除（Xray 成功、sing-box 失败）：应回滚 nodes.json 与 Xray 配置
+touch "$MOCK_STATE/sb_check_fail"
+if remove_nodes_by_keys $'tcp\ntuic' >/dev/null 2>&1; then
+  echo "sing-box 失败时跨内核删除不应返回成功" >&2; exit 1
+fi
+rm -f "$MOCK_STATE/sb_check_fail"
+assert_eq "true" "$(nodes_read | jq 'has("tcp") and has("tuic")')" "跨内核删除失败后 nodes.json 应全部恢复"
+assert_eq "20001" "$(jq -r '.inbounds[] | select(.tag=="rainbow-tcp") | .port' "$XRAY_CONFIG")" "跨内核删除失败后已应用的 Xray 配置也应回滚"
+
+# 4.5 删除成功路径：正确更新配置并清理 tunnel 服务文件
+remove_nodes_by_keys "tunnel-quick" >/dev/null
+assert_eq "false" "$(nodes_read | jq 'has("tunnel-quick")')" "删除成功后 nodes.json 不再包含 tunnel-quick"
+assert_eq "1" "$(jq '.inbounds | length' "$XRAY_CONFIG")" "删除成功后 Xray 配置已移除 tunnel-quick"
+[[ ! -f "$SYSTEMD_DIR/${CF_QUICK_SERVICE}.service" ]] \
+  || { echo "删除成功后应清理 tunnel-quick systemd 服务文件" >&2; exit 1; }
+
+# 4.6 多选部署中途按 Esc 取消：不得提前写入前面已生成的节点记录
+nodes_write '{}'
+printf '[Unit]\nDescription=mock\n' > "$SYSTEMD_DIR/${XRAY_SERVICE}.service"
+cat > "$XRAY_BIN" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  x25519) printf 'PrivateKey: priv_mock\nPassword: pub_mock\n' ;;
+  uuid)   printf 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\n' ;;
+  *)      exit 0 ;;
+esac
+EOF
+chmod +x "$XRAY_BIN"
+cat > "$BIN_DIR/gum" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  style)   exit 0 ;;
+  choose)  printf 'tcp | mock\nws | mock\n' ;;
+  confirm) exit 1 ;;
+  input)   exit 130 ;;
+  *)       exit 0 ;;
+esac
+EOF
+chmod +x "$BIN_DIR/gum"
+detect_public_ipv4() { printf '1.2.3.4\n'; }
+detect_reality_sni() { printf 'www.kernel.org\n'; }
+deploy_nodes_interactive >/dev/null 2>&1
+assert_eq "{}" "$(nodes_read | jq -c .)" "多选部署中途取消后 nodes.json 不应残留未部署的 tcp 记录"
+
+# 4.7 编辑临时隧道改端口但隧道服务重启失败：应回滚 nodes.json、Xray 配置与隧道服务文件
+nodes_write '{
+  "tunnel-quick": {
+    "core": "xray", "type": "tunnel-quick", "port": 20005, "address": "demo.trycloudflare.com", "warp": false,
+    "uuid": "55555555-5555-5555-5555-555555555555", "sni": "demo.trycloudflare.com", "path": "/qt",
+    "decryption": "none", "encryption": "none", "preferred_address": ""
+  }
+}'
+printf '#!/usr/bin/env bash\nexit 0\n' > "$CF_BIN"
+chmod +x "$CF_BIN"
+apply_core xray >/dev/null
+printf '[Service]\nExecStart=%s tunnel --url http://127.0.0.1:20005\n' "$CF_BIN" \
+  > "$SYSTEMD_DIR/${CF_QUICK_SERVICE}.service"
+orig_qt=$(nodes_read | jq -c '.["tunnel-quick"]')
+new_qt=$(jq -c '.port = 20099' <<<"$orig_qt")
+touch "$MOCK_STATE/restart_fail_once_${CF_QUICK_SERVICE}"
+if save_and_apply_node "tunnel-quick" xray "$new_qt" "$orig_qt" >/dev/null 2>&1; then
+  echo "临时隧道重启失败时 save_and_apply_node 不应返回成功" >&2; exit 1
+fi
+assert_eq "20005" "$(nodes_read | jq -r '.["tunnel-quick"].port')" "临时隧道重启失败后 nodes.json 应回滚旧端口"
+assert_eq "20005" "$(jq -r '.inbounds[] | select(.tag=="rainbow-tunnel-quick") | .port' "$XRAY_CONFIG")" "临时隧道重启失败后 Xray 配置应回滚旧端口"
+grep -q '127\.0\.0\.1:20005' "$SYSTEMD_DIR/${CF_QUICK_SERVICE}.service" \
+  || { echo "临时隧道重启失败后 systemd 服务文件应恢复旧端口 20005" >&2; exit 1; }
+
+# 4.8 自动续期后服务重启失败：acme_renew 必须返回非零，不得误报成功
+mkdir -p "$ACME_HOME" "$ACME_DATA/certificates"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$LEGO_BIN"
+chmod +x "$LEGO_BIN"
+printf 'mock-token\n' > "$ACME_TOKEN_FILE"
+printf 'example.com\n' > "$TLS_DOMAIN_FILE"
+printf 'old-cert\n' > "$ACME_CERT"
+printf 'old-key\n' > "$ACME_KEY"
+printf 'new-cert\n' > "$ACME_DATA/certificates/example.com.crt"
+printf 'new-key\n' > "$ACME_DATA/certificates/example.com.key"
+touch "$MOCK_STATE/restart_fail_once_${XRAY_SERVICE}"
+if acme_renew >/dev/null 2>&1; then
+  echo "续期后服务重启失败时 acme_renew 不应返回成功" >&2; exit 1
+fi
 
 echo "==> 全部检查通过！"
