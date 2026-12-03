@@ -47,16 +47,30 @@ pop_answer() {
   printf '%s\n' "$line"
 }
 
-CONFIRM_H2_CDN=0
 CONFIRM_WARP=0
 gum() {
   case "$1" in
     choose) pop_answer choose | tr ';' '\n' ;;
-    input) printf 'input\n' >> "$tmp/prompt-order"; pop_answer input ;;
+    input)
+      printf 'input\n' >> "$tmp/prompt-order"
+      local answer
+      answer=$(pop_answer input) || return 1
+      if [[ "$answer" == "__ACCEPT_DEFAULT__" ]]; then
+        while (( $# > 1 )); do
+          if [[ "$1" == "--value" ]]; then
+            printf '%s\n' "$2"
+            return
+          fi
+          shift
+        done
+        return 1
+      fi
+      printf '%s\n' "$answer"
+      ;;
     confirm)
       case "${!#}" in
         '是否现在申请 Cloudflare ACME 证书？'|'确认删除选中的节点？'|'确认覆盖重建？') return 0 ;;
-        'VLESS XHTTP H2 是否走 Cloudflare CDN（开启小黄云 + 回源规则）？') (( CONFIRM_H2_CDN )) ;;
+        *"是否走 Cloudflare CDN"*) printf "unexpected CDN prompt\n" >> "$tmp/prompt-order"; return 1 ;;
         '是否让本次所选节点默认走 WARP 出站？')
           printf 'warp\n' >> "$tmp/prompt-order"
           (( CONFIRM_WARP ))
@@ -125,7 +139,7 @@ printf '==> 首次引导、批量搭建与分享\n'
 PUBLIC_IPV4='198.51.100.10'
 protocols='raw;xhttp;xhttp-h2;xhttp-h3;ws;tunnel-quick;tunnel-named;tuic;anytls;hysteria2'
 printf '%s\n' "$protocols" > "$tmp/choose"
-printf '%s\n' ' jp ' ' jp-ws ' '  ' '' ' jp-tunnel.example.com ' ' test-token ' '' > "$tmp/input"
+printf '%s\n' ' jp ' '__ACCEPT_DEFAULT__' '' ' jp-ws ' '  ' '' ' jp-tunnel.example.com ' ' test-token ' '' > "$tmp/input"
 onboarding_wizard </dev/null > "$tmp/deployed"
 assert_eq jp "$(node_host_prefix)" "首次引导保存节点前缀"
 assert_eq 'test-token' "$(<"$CF_NAMED_TOKEN")" "固定隧道 Token 去除首尾空白"
@@ -148,10 +162,18 @@ assert_eq false "$(nodes_read | jq '[.ws, .["tunnel-quick"], .["tunnel-named"]] 
 expect_link "$tmp/deployed" '^vless://[^@]+@fresh\.trycloudflare\.com:443\?[^#]*sni=fresh\.trycloudflare\.com'
 expect_link "$tmp/deployed" 'DNS 解析：jp-ws\.example\.com -> 198\.51\.100\.10（开启小黄云），SSL/TLS 设为 Full \(strict\)'
 expect_link "$tmp/deployed" '回源规则：Origin Rule 匹配 Hostname 等于 jp-ws\.example\.com -> 目标端口改写为 [0-9]+（放行 TCP [0-9]+）'
-expect_link "$tmp/deployed" '套 CF 提示：如需开启小黄云 \+ 回源规则 \+ 优选域名'
+expect_link "$tmp/deployed" 'Origin Rule.*jp-xhttp\.example\.com.*目标端口改写为 [0-9]+'
+expect_link "$tmp/deployed" '^vless://[^@]+@jp-xhttp\.example\.com:443\?[^#]*sni=jp-xhttp\.example\.com[^#]*alpn=h2&type=xhttp&host=jp-xhttp\.example\.com'
+assert_eq '[true,443,"jp-xhttp.example.com","",false]' \
+  "$(nodes_read | jq -c '.["xhttp-h2"] | [.cf_cdn, .client_port, .sni, .preferred_address, has("preferred_port")]')" \
+  "留空优选地址使用业务域名和默认 443"
+expect_absent "$tmp/prompt-order" 'unexpected CDN prompt'
+expect_link "$tmp/deployed" '^vless://[^@]+@jp-xhttp\.example\.com:443\?[^#]*sni=jp-xhttp\.example\.com[^#]*alpn=h3&type=xhttp&host=jp-xhttp\.example\.com[^#]*mode=packet-up#jp-H2-CDN-H3$'
+expect_link "$tmp/deployed" '^vless://[^@]+@198\.51\.100\.10:[0-9]+\?[^#]*sni=jp-xhttp\.example\.com&alpn=h2&type=xhttp[^#]*#jp-H2-DIRECT$'
+
 expect_link "$tmp/deployed" '隧道路由：Cloudflare Zero Trust Published Application 配置 jp-tunnel\.example\.com -> http://127\.0\.0\.1:[0-9]+'
 show_all_nodes > "$tmp/links"
-assert_eq 10 "$(grep -Ec '^(vless|tuic|anytls|hysteria2)://' "$tmp/links")" "列出所有分享链接"
+assert_eq 12 "$(grep -Ec '^(vless|tuic|anytls|hysteria2)://' "$tmp/links")" "列出所有分享链接"
 expect_link "$tmp/links" '^vless://[^?]+\?[^#]*&type=tcp&headerType=none#jp-RAW$'
 expect_link "$tmp/links" '^vless://[^@]+@jp-ws\.example\.com:443\?.*#jp-WS$'
 expect_link "$tmp/links" '^vless://[^@]+@jp-tunnel\.example\.com:443\?.*#jp-TUNNEL$'
@@ -185,13 +207,16 @@ assert_eq '/newpath' "$(nodes_read | jq -r '.ws.path')" "WebSocket 路径去除�
 expect_absent "$tmp/edited_ws_path" 'Origin Rule|DNS|优选地址'
 
 printf '==> 编辑 XHTTP H2 开启 Cloudflare CDN、修改域名与切回直连\n'
+printf '%s\n' 'xhttp-h2' 'Cloudflare CDN' '保存并应用' > "$tmp/choose"
+manage_edit_node </dev/null > "$tmp/h2_initial_direct"
+expect_link "$tmp/h2_initial_direct" '^vless://[^@]+@198\.51\.100\.10:[0-9]+\?[^#]*sni=jp-xhttp\.example\.com&alpn=h2&type=xhttp'
 printf '%s\n' 'xhttp-h2' 'Cloudflare CDN' '客户端 CF 端口' '2083' '监听端口' '优选域名/IP' '保存并应用' > "$tmp/choose"
 printf '%s\n' '55002' 'cf.best.com' > "$tmp/input"
 manage_edit_node </dev/null > "$tmp/edited_h2_cf"
 assert_eq '[true,55002,2083,false]' "$(nodes_read | jq -c '.["xhttp-h2"] | [.cf_cdn, .port, .client_port, has("address")]')" "XHTTP H2 启用 CF CDN"
-expect_link "$tmp/edited_h2_cf" '^vless://[^@]+@cf\.best\.com:443\?[^#]*sni=jp-h2\.example\.com[^#]*alpn=h2&type=xhttp&host=jp-h2\.example\.com'
-expect_link "$tmp/edited_h2_cf" 'DNS 解析：jp-h2\.example\.com -> 198\.51\.100\.10.*HTTP/2 to Origin'
-expect_link "$tmp/edited_h2_cf" 'Origin Rule.*jp-h2\.example\.com.*55002'
+expect_link "$tmp/edited_h2_cf" '^vless://[^@]+@cf\.best\.com:443\?[^#]*sni=jp-xhttp\.example\.com[^#]*alpn=h2&type=xhttp&host=jp-xhttp\.example\.com'
+expect_link "$tmp/edited_h2_cf" 'DNS 解析：jp-xhttp\.example\.com -> 198\.51\.100\.10.*HTTP/2 to Origin'
+expect_link "$tmp/edited_h2_cf" 'Origin Rule.*jp-xhttp\.example\.com.*55002'
 
 printf '%s\n' 'xhttp-h2' '服务域名' '保存并应用' > "$tmp/choose"
 printf '%s\n' 'h2-new.example.com' > "$tmp/input"
@@ -207,16 +232,24 @@ expect_link "$tmp/edited_h2_direct" '1\. 已切回直连：客户端直连 198\.
 expect_absent "$tmp/edited_h2_direct" 'Origin Rule'
 
 printf '==> 直接以 Cloudflare CDN 模式搭建 XHTTP H2\n'
-CONFIRM_H2_CDN=1
 printf '%s\n' 'xhttp-h2' > "$tmp/choose"
-printf '%s\n' 'jp-h2-cf' 'cf.example.org' '8443' > "$tmp/input"
+printf '%s\n' 'jp-xhttp-cf' 'cf.example.org' '8443' > "$tmp/input"
 deploy_nodes_interactive </dev/null > "$tmp/deployed_h2_cf"
-CONFIRM_H2_CDN=0
-assert_eq '[true,443,"jp-h2-cf.example.com","cf.example.org",false]' \
+assert_eq '[true,443,"jp-xhttp-cf.example.com","cf.example.org",false]' \
   "$(nodes_read | jq -c '.["xhttp-h2"] | [.cf_cdn, .client_port, .sni, .preferred_address, has("address")]')" \
   "直接部署 XHTTP H2 CF CDN 节点"
-expect_link "$tmp/deployed_h2_cf" '^vless://[^@]+@cf\.example\.org:8443\?[^#]*sni=jp-h2-cf\.example\.com[^#]*host=jp-h2-cf\.example\.com'
-expect_link "$tmp/deployed_h2_cf" 'DNS 解析：jp-h2-cf\.example\.com.*HTTP/2 to Origin'
+expect_link "$tmp/deployed_h2_cf" '^vless://[^@]+@cf\.example\.org:8443\?[^#]*sni=jp-xhttp-cf\.example\.com[^#]*host=jp-xhttp-cf\.example\.com'
+expect_link "$tmp/deployed_h2_cf" 'DNS 解析：jp-xhttp-cf\.example\.com.*HTTP/2 to Origin'
+assert_eq 3 "$(grep -c '^vless://' "$tmp/deployed_h2_cf")" "同一 H2 入站导出三条链接"
+expect_link "$tmp/deployed_h2_cf" '^vless://[^@]+@cf\.example\.org:8443\?[^#]*sni=jp-xhttp-cf\.example\.com[^#]*alpn=h3&type=xhttp&host=jp-xhttp-cf\.example\.com[^#]*mode=packet-up#jp-H2-CDN-H3$'
+assert_eq '["h2"]' "$(jq -c '.inbounds[] | select(.tag == "rainbow-xhttp-h2") | .streamSettings.tlsSettings.alpn' "$XRAY_CONFIG")" "H3 链接不增加或改变源站 H2 入站"
+new_h2=$(nodes_read | jq -c '.["xhttp-h2"]')
+PUBLIC_IPV4="" PUBLIC_IPV6=2001:db8::1 render_node_links xhttp-h2 "$new_h2" > "$tmp/ipv6_h2"
+expect_link "$tmp/ipv6_h2" '^vless://[^@]+@\[2001:db8::1\]:[0-9]+\?.*#jp-H2-DIRECT$'
+PUBLIC_IPV4="" PUBLIC_IPV6="" render_node_links xhttp-h2 "$new_h2" > "$tmp/no_ip_h2"
+expect_absent "$tmp/no_ip_h2" 'H2-DIRECT'
+assert_eq 2 "$(grep -c '^vless://' "$tmp/no_ip_h2")" "无公网 IP 时保留两条 CDN 链接"
+
 before_restarts=$(<"$tmp/restarts")
 printf '%s\n' 'xhttp-h2' '优选地址端口' '保存并应用' > "$tmp/choose"
 printf '%s\n' '' > "$tmp/input"

@@ -1099,11 +1099,11 @@ render_sing_box_config() {
 
 # 生成单节点分享链接（直接从 nodes.json 的节点对象渲染）
 render_node_uri() {
-  local key=$1 node_json=$2 prefix label
+  local key=$1 node_json=$2 variant=${3:-} origin=${4:-} prefix label
   prefix=$(node_host_prefix)
   label="${prefix}-$(node_short_tag "$key")"
 
-  jq -r --arg share_label "$label" '
+  jq -r --arg share_label "$label" --arg variant "$variant" --arg origin "$origin" '
     def is_ws: .type == "ws" or .type == "tunnel-quick" or .type == "tunnel-named";
     def is_cf_h2: .type == "xhttp-h2" and .cf_cdn == true;
     def has_preferred: (.preferred_address // "") != "";
@@ -1111,16 +1111,20 @@ render_node_uri() {
     def cf_port: if has_preferred then (.preferred_port // .client_port // 443)
                  else (.client_port // 443) end;
     def fmt_host: if (contains(":") and (startswith("[") | not)) then "[" + . + "]" else . end;
-    ((if (is_ws or is_cf_h2) then
+    ((if is_cf_h2 and $variant == "-DIRECT" then $origin
+      elif (is_ws or is_cf_h2) then
         if has_preferred then .preferred_address else .sni end
       else .address end) | fmt_host) as $host |
-    ($share_label + (if .warp then "-WARP" else "" end) | @uri) as $tag |
+    ($share_label + $variant + (if .warp then "-WARP" else "" end) | @uri) as $tag |
     if .type == "raw" then
       "vless://\(.uuid)@\($host):\(.port)?encryption=none&flow=xtls-rprx-vision&security=reality&sni=\(.sni)&fp=chrome&pbk=\(.public_key)&sid=\(.short_id)&type=tcp&headerType=none#\($tag)"
     elif .type == "xhttp" then
       "vless://\(.uuid)@\($host):\(.port)?encryption=none&security=reality&sni=\(.sni)&fp=chrome&pbk=\(.public_key)&sid=\(.short_id)&type=xhttp&path=\(.path | @uri)&mode=auto#\($tag)"
+    elif is_cf_h2 and $variant == "-DIRECT" then
+      "vless://\(.uuid)@\($host):\(.port)?encryption=none&security=tls&sni=\(.sni)&alpn=h2&type=xhttp&path=\(.path | @uri)&mode=auto#\($tag)"
     elif is_cf_h2 then
-      "vless://\(.uuid)@\($host):\(cf_port)?encryption=none&security=tls&sni=\(.sni)&fp=chrome&alpn=h2&type=xhttp&host=\(.sni)&path=\(.path | @uri)&mode=auto#\($tag)"
+      (if $variant == "-CDN-H3" then ["h3", "packet-up"] else ["h2", "auto"] end) as $http |
+      "vless://\(.uuid)@\($host):\(cf_port)?encryption=none&security=tls&sni=\(.sni)&fp=chrome&alpn=\($http[0])&type=xhttp&host=\(.sni)&path=\(.path | @uri)&mode=\($http[1])#\($tag)"
     elif (.type == "xhttp-h2" or .type == "xhttp-h3") then
       "vless://\(.uuid)@\($host):\(.port)?encryption=none&security=tls&sni=\(.sni)&alpn=\(.type | ltrimstr("xhttp-"))&type=xhttp&path=\(.path | @uri)&mode=auto#\($tag)"
     elif is_ws then
@@ -1139,6 +1143,27 @@ render_node_uri() {
       + "#\($tag)"
     else "" end
   ' <<<"$node_json"
+}
+
+# CDN H2 节点可用多种客户端入口，均指向同一个源站入站。
+render_node_links() {
+  local key=$1 node_json=$2 origin
+  if [[ "$key" != "xhttp-h2" ]] || ! is_cf_cdn_node "$node_json"; then
+    render_node_uri "$key" "$node_json"
+    return
+  fi
+
+  origin=$(origin_ip_hint)
+  if is_ip_address "$origin"; then
+    printf '  IP 直连 H2（需放行源站 TCP 端口）：\n'
+    render_node_uri "$key" "$node_json" "-DIRECT" "$origin"
+  else
+    printf '  未检测到源站公网 IP，跳过直连链接。\n'
+  fi
+  printf '  CDN H2：\n'
+  render_node_uri "$key" "$node_json" "-CDN-H2"
+  printf '  CDN H3（需客户端支持 XHTTP H3、Cloudflare 开启 HTTP/3、入口端口支持 QUIC）：\n'
+  render_node_uri "$key" "$node_json" "-CDN-H3"
 }
 
 is_cf_cdn_node() {
@@ -1671,7 +1696,7 @@ show_all_nodes() {
 
   while IFS=$'\t' read -r _ key; do
     node_json=$(jq -c --arg k "$key" '.[$k]' <<<"$nodes_json")
-    uri=$(render_node_uri "$key" "$node_json")
+    uri=$(render_node_links "$key" "$node_json")
     gum style --foreground 212 --bold "$(node_summary_line "$key" "$node_json")"
     printf '%s\n\n' "$uri"
   done <<<"$rows"
@@ -2014,7 +2039,7 @@ manage_edit_node() {
         fi
 
         ui_info "$(node_type_title "$key") 节点已更新并生效！"
-        printf '\n%s\n' "$(render_node_uri "$key" "$draft_json")"
+        printf '\n%s\n' "$(render_node_links "$key" "$draft_json")"
         edit_tips=$(render_edit_tips "$orig_json" "$draft_json")
         if [[ -n "$edit_tips" ]]; then
           printf '\n'
@@ -2144,7 +2169,7 @@ deploy_protocol_options() {
       "anytls        |  AnyTLS（轻量化直连）"
     if has_valid_acme; then
       printf '%s\n' \
-        "xhttp-h2      |  $(node_type_title xhttp-h2)（TLS / 可选 CF CDN，需 TCP 放行）" \
+        "xhttp-h2      |  $(node_type_title xhttp-h2)（TLS / CF CDN，需 TCP 放行）" \
         "xhttp-h3      |  $(node_type_title xhttp-h3)（直连 QUIC，需 UDP 放行）" \
         "ws            |  VLESS WS TLS（套盾防封）"
     fi
@@ -2256,33 +2281,6 @@ deploy_nodes_interactive() {
         uuid=$("$XRAY_BIN" uuid)
         ;;
 
-      xhttp-h2)
-        cert_domain=$(acme_domain)
-        port=$(random_port "$draft_nodes")
-        path="/$(random_hex 6)"
-        uuid=$("$XRAY_BIN" uuid)
-        if ui_confirm "VLESS XHTTP H2 是否走 Cloudflare CDN（开启小黄云 + 回源规则）？" false; then
-          cf_cdn="true"
-          ui_info "配置 VLESS XHTTP H2 + Cloudflare CDN："
-          local sub
-          sub=$(ui_input "子域名前缀（根域名 ${cert_domain}）：" "$(node_subdomain_label h2 "$cert_domain")") || return 0
-          sub=$(printf '%s' "$sub" | tr '[:upper:]' '[:lower:]')
-          sni="${sub}.${cert_domain}"
-          valid_domain "$sni" || { ui_error "域名格式无效：$sni"; return 1; }
-          if [[ "$sub" == *.* ]]; then
-            ui_error "TLS 域名不受当前 ACME 证书覆盖：$sni"
-            return 1
-          fi
-          preferred=$(prompt_optional_address "优选域名/IP（留空直接用 ${sni}）：" "" "可选") || return 0
-        else
-          if [[ -z "$public_ip" ]]; then
-            public_ip=$(prompt_address "$PUBLIC_IPV6") || return 0
-          fi
-          address=$public_ip
-          sni="$(node_subdomain_label h2 "$cert_domain").$cert_domain"
-        fi
-        ;;
-
       xhttp-h3)
         port=$(random_port "$draft_nodes")
         address=$public_ip
@@ -2292,11 +2290,15 @@ deploy_nodes_interactive() {
         uuid=$("$XRAY_BIN" uuid)
         ;;
 
-      ws)
-        ui_info "配置 VLESS WS + Cloudflare CDN："
-        local sub
+      ws|xhttp-h2)
+        local sub subdomain_tag=ws
+        if [[ "$t" == "xhttp-h2" ]]; then
+          cf_cdn="true"
+          subdomain_tag=xhttp
+        fi
+        ui_info "配置 $(node_type_title "$t") + Cloudflare CDN："
         cert_domain=$(acme_domain)
-        sub=$(ui_input "子域名前缀（根域名 ${cert_domain}）：" "$(node_subdomain_label ws "$cert_domain")") || return 0
+        sub=$(ui_input "子域名前缀（根域名 ${cert_domain}）：" "$(node_subdomain_label "$subdomain_tag" "$cert_domain")") || return 0
         sub=$(printf '%s' "$sub" | tr '[:upper:]' '[:lower:]')
         sni="${sub}.${cert_domain}"
         valid_domain "$sni" || { ui_error "域名格式无效：$sni"; return 1; }
@@ -2434,7 +2436,7 @@ deploy_nodes_interactive() {
   latest_nodes=$(nodes_read)
   for t in "${selected_types[@]}"; do
     n_json=$(jq -c --arg k "$t" '.[$k]' <<<"$latest_nodes")
-    n_uri=$(render_node_uri "$t" "$n_json")
+    n_uri=$(render_node_links "$t" "$n_json")
     gum style --foreground 212 --bold "$(node_summary_line "$t" "$n_json")"
     printf '%s\n\n' "$n_uri"
     node_tip=$(render_deploy_tips "$t" "$n_json")
