@@ -131,6 +131,15 @@ uri_ws=$(render_node_uri ws "$(nodes_read | jq -c '.ws')")
 assert_eq "20004" \
   "$(jq -r '.inbounds[] | select(.tag=="rainbow-ws") | .port' <<<"$xray_cfg")" "WS 源站监听使用高位 port"
 
+# 回归测试：无 client_port 的旧 WS 节点只改源站端口时，应保留原客户端端口
+legacy_ws='{"core":"xray","type":"ws","port":443,"address":"cdn.example.com","warp":false,"uuid":"44444444-4444-4444-4444-444444444444","sni":"cdn.example.com","path":"/wspath","encryption":"none"}'
+edited_legacy_ws=$(update_node_port_json "$legacy_ws" 20101)
+assert_eq "20101" "$(jq -r '.port' <<<"$edited_legacy_ws")" "旧 WS 节点源站端口已更新"
+assert_eq "443" "$(jq -r '.client_port' <<<"$edited_legacy_ws")" "旧 WS 节点保留原客户端端口 443"
+uri_legacy_ws=$(render_node_uri ws "$edited_legacy_ws")
+[[ "$uri_legacy_ws" == vless://44444444-4444-4444-4444-444444444444@cdn.example.com:443* ]] \
+  || { echo "旧 WS 节点改源站端口后分享链接应保留 :443: $uri_legacy_ws" >&2; exit 1; }
+
 uri_tunnel=$(render_node_uri tunnel-named "$(nodes_read | jq -c '.["tunnel-named"]')")
 [[ "$uri_tunnel" == vless://66666666-6666-6666-6666-666666666666@cf.best.ip:443*sni=tun.example.com*host=tun.example.com* ]] \
   || { echo "Named Tunnel 链接格式异常: $uri_tunnel" >&2; exit 1; }

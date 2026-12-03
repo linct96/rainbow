@@ -1054,6 +1054,14 @@ port_occupied() {
   ss "$ss_flag" 2>/dev/null | awk 'NR>1 {print $4}' | grep -qE ":${port}$"
 }
 
+update_node_port_json() {
+  local node_json=$1 new_port=$2
+  jq -c --argjson p "$new_port" '
+    (if .type == "ws" and (.client_port // null) == null then .client_port = .port else . end)
+    | .port = $p
+  ' <<<"$node_json"
+}
+
 manage_edit_node() {
   ui_title "编辑节点"
   local nodes_json keys key
@@ -1201,7 +1209,7 @@ manage_edit_node() {
           ui_pause
           continue
         fi
-        draft_json=$(jq -c --argjson p "$new_val" '.port = $p' <<<"$draft_json")
+        draft_json=$(update_node_port_json "$draft_json" "$new_val")
         ;;
 
       "客户端 CF 端口"*)
