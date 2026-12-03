@@ -1101,7 +1101,7 @@ render_sing_box_config() {
 render_node_uri() {
   local key=$1 node_json=$2 variant=${3:-} origin=${4:-} prefix label
   prefix=$(node_host_prefix)
-  label="${prefix}-$(node_short_tag "$key")"
+  label="${prefix}-${variant:-$(node_short_tag "$key")}"
 
   jq -r --arg share_label "$label" --arg variant "$variant" --arg origin "$origin" '
     def is_ws: .type == "ws" or .type == "tunnel-quick" or .type == "tunnel-named";
@@ -1111,19 +1111,19 @@ render_node_uri() {
     def cf_port: if has_preferred then (.preferred_port // .client_port // 443)
                  else (.client_port // 443) end;
     def fmt_host: if (contains(":") and (startswith("[") | not)) then "[" + . + "]" else . end;
-    ((if is_cf_h2 and $variant == "-DIRECT" then $origin
+    ((if is_cf_h2 and $variant == "IP-H2" then $origin
       elif (is_ws or is_cf_h2) then
         if has_preferred then .preferred_address else .sni end
       else .address end) | fmt_host) as $host |
-    ($share_label + $variant + (if .warp then "-WARP" else "" end) | @uri) as $tag |
+    ($share_label + (if .warp then "-WARP" else "" end) | @uri) as $tag |
     if .type == "raw" then
       "vless://\(.uuid)@\($host):\(.port)?encryption=none&flow=xtls-rprx-vision&security=reality&sni=\(.sni)&fp=chrome&pbk=\(.public_key)&sid=\(.short_id)&type=tcp&headerType=none#\($tag)"
     elif .type == "xhttp" then
       "vless://\(.uuid)@\($host):\(.port)?encryption=none&security=reality&sni=\(.sni)&fp=chrome&pbk=\(.public_key)&sid=\(.short_id)&type=xhttp&path=\(.path | @uri)&mode=auto#\($tag)"
-    elif is_cf_h2 and $variant == "-DIRECT" then
+    elif is_cf_h2 and $variant == "IP-H2" then
       "vless://\(.uuid)@\($host):\(.port)?encryption=none&security=tls&sni=\(.sni)&alpn=h2&type=xhttp&path=\(.path | @uri)&mode=auto#\($tag)"
     elif is_cf_h2 then
-      (if $variant == "-CDN-H3" then ["h3", "packet-up"] else ["h2", "auto"] end) as $http |
+      (if $variant == "CDN-H3" then ["h3", "packet-up"] else ["h2", "auto"] end) as $http |
       "vless://\(.uuid)@\($host):\(cf_port)?encryption=none&security=tls&sni=\(.sni)&fp=chrome&alpn=\($http[0])&type=xhttp&host=\(.sni)&path=\(.path | @uri)&mode=\($http[1])#\($tag)"
     elif (.type == "xhttp-h2" or .type == "xhttp-h3") then
       "vless://\(.uuid)@\($host):\(.port)?encryption=none&security=tls&sni=\(.sni)&alpn=\(.type | ltrimstr("xhttp-"))&type=xhttp&path=\(.path | @uri)&mode=auto#\($tag)"
@@ -1155,15 +1155,20 @@ render_node_links() {
 
   origin=$(origin_ip_hint)
   if is_ip_address "$origin"; then
-    printf '  IP 直连 H2（需放行源站 TCP 端口）：\n'
-    render_node_uri "$key" "$node_json" "-DIRECT" "$origin"
+    printf '  IP-H2\n'
+    render_node_uri "$key" "$node_json" "IP-H2" "$origin"
   else
     printf '  未检测到源站公网 IP，跳过直连链接。\n'
   fi
-  printf '  CDN H2：\n'
-  render_node_uri "$key" "$node_json" "-CDN-H2"
-  printf '  CDN H3（需客户端支持 XHTTP H3、Cloudflare 开启 HTTP/3、入口端口支持 QUIC）：\n'
-  render_node_uri "$key" "$node_json" "-CDN-H3"
+  printf '  CDN-H2\n'
+  render_node_uri "$key" "$node_json" "CDN-H2"
+  printf '  CDN-H3\n'
+  render_node_uri "$key" "$node_json" "CDN-H3"
+  if is_ip_address "$origin"; then
+    printf '  IP-H2：需放行源站 TCP 端口。\n'
+  fi
+  printf '  CDN-H3：需客户端支持 XHTTP H3、Cloudflare 开启 HTTP/3、入口端口支持 QUIC。\n'
+
 }
 
 is_cf_cdn_node() {
@@ -1190,23 +1195,11 @@ origin_ip_hint() {
 }
 
 node_summary_line() {
-  local key=$1 node_json=$2 title egress port client_port preferred pref_host preferred_port
+  local key=$1 node_json=$2 title egress port
   title=$(node_type_title "$key")
   egress=$(jq -r 'if .warp then "WARP" else "直出" end' <<<"$node_json")
   port=$(jq -r '.port' <<<"$node_json")
-  if is_cf_cdn_node "$node_json"; then
-    client_port=$(jq -r '.client_port' <<<"$node_json")
-    preferred=$(jq -r '.preferred_address // ""' <<<"$node_json")
-    if [[ -n "$preferred" ]]; then
-      pref_host=$(format_uri_host "$preferred")
-      preferred_port=$(jq -r '.preferred_port // .client_port // 443' <<<"$node_json")
-      printf '%s  [CF 入口: %s:%s -> 源站: %s | 出站: %s]' "$title" "$pref_host" "$preferred_port" "$port" "$egress"
-    else
-      printf '%s  [CF: %s -> 源站: %s | 出站: %s]' "$title" "$client_port" "$port" "$egress"
-    fi
-  else
-    printf '%s  [端口: %s | 出站: %s]' "$title" "$port" "$egress"
-  fi
+  printf '%s  [端口: %s | 出站: %s]' "$title" "$port" "$egress"
 }
 
 render_cf_cdn_checklist() {
