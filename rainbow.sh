@@ -919,7 +919,7 @@ node_type_title() {
 
 node_short_tag() {
   case "$1" in
-    raw)          printf 'TCP' ;;
+    raw)          printf 'RAW' ;;
     xhttp)        printf 'XHTTP' ;;
     xhttp-h2)     printf 'H2' ;;
     xhttp-h3)     printf 'H3' ;;
@@ -2462,7 +2462,7 @@ onboarding_wizard() {
   else
     gum style --faint "当前前缀：${current_prefix:-未设置}（默认主机名）"
   fi
-  gum style --faint "节点前缀用于生成分享链接名称（如 jp-TCP）与新建节点的默认子域名（如 jp-ws.example.com）。"
+  gum style --faint "节点前缀用于生成分享链接名称（如 jp-RAW）与新建节点的默认子域名（如 jp-ws.example.com）。"
   gum style --foreground 214 "建议设置一个简洁的前缀（仅支持字母、数字和连字符 -，不超过 24 个字符，如 jp、sg、us1），避免主机名过长导致节点名称和子域名冗长。"
   printf '\n'
 
@@ -2653,7 +2653,7 @@ manage_node_prefix() {
     else
       gum style --faint "当前前缀：${current:-未设置}（默认主机名）"
     fi
-    gum style --faint "用于生成分享链接名称（如 ${current:-node}-TCP）与新建节点的默认子域名（仅支持字母、数字和连字符 -，不超过 24 个字符）。"
+    gum style --faint "用于生成分享链接名称（如 ${current:-node}-RAW）与新建节点的默认子域名（仅支持字母、数字和连字符 -，不超过 24 个字符）。"
     printf '\n'
 
     local action

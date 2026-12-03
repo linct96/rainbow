@@ -152,6 +152,7 @@ expect_link "$tmp/deployed" '套 CF 提示：如需开启小黄云 \+ 回源规�
 expect_link "$tmp/deployed" '隧道路由：Cloudflare Zero Trust Published Application 配置 jp-tunnel\.example\.com -> http://127\.0\.0\.1:[0-9]+'
 show_all_nodes > "$tmp/links"
 assert_eq 10 "$(grep -Ec '^(vless|tuic|anytls|hysteria2)://' "$tmp/links")" "列出所有分享链接"
+expect_link "$tmp/links" '^vless://[^?]+\?[^#]*&type=tcp&headerType=none#jp-RAW$'
 expect_link "$tmp/links" '^vless://[^@]+@jp-ws\.example\.com:443\?.*#jp-WS$'
 expect_link "$tmp/links" '^vless://[^@]+@jp-tunnel\.example\.com:443\?.*#jp-TUNNEL$'
 expect_link "$tmp/links" '^vless://[^@]+@fresh\.trycloudflare\.com:443\?.*#jp-TUNNEL$'
