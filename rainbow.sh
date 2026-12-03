@@ -2356,16 +2356,16 @@ show_status_bar() {
     v6_seg=$'\033[2m未探测到\033[0m'
   fi
 
-  local line_core line_nodes line_prefix line_acme line_v4 line_v6 width divider=""
+  local line_core line_acme line_nodes line_prefix line_v4 line_v6 width divider=""
   line_core=$(printf '\033[2m核心\033[0m   %s   %s' "$xray_seg" "$sb_seg")
+  line_acme=$(printf '\033[2m证书\033[0m   %s' "$acme_seg")
   line_nodes=$(printf '\033[2m节点\033[0m   %s' "$nodes_seg")
   line_prefix=$(printf '\033[2m前缀\033[0m   %s' "$prefix_seg")
-  line_acme=$(printf '\033[2m证书\033[0m   %s' "$acme_seg")
   line_v4=$(printf '\033[2mIPv4\033[0m   %s' "$v4_seg")
   line_v6=$(printf '\033[2mIPv6\033[0m   %s' "$v6_seg")
 
   width=$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
-    "$line_core" "$line_nodes" "$line_prefix" "$line_acme" "$line_v4" "$line_v6" | status_bar_width)
+    "$line_core" "$line_acme" "$line_nodes" "$line_prefix" "$line_v4" "$line_v6" | status_bar_width)
   local i
   for (( i = 0; i < width; i++ )); do
     divider+="─"
@@ -2373,7 +2373,7 @@ show_status_bar() {
 
   local content
   content=$(printf '%s\n%s\n%s\n%s\n\033[2m%s\033[0m\n%s\n%s' \
-    "$line_core" "$line_nodes" "$line_prefix" "$line_acme" "$divider" "$line_v4" "$line_v6")
+    "$line_core" "$line_acme" "$line_nodes" "$line_prefix" "$divider" "$line_v4" "$line_v6")
 
   gum style --border rounded --border-foreground 240 --padding "0 1" --margin "0 0 1 0" "$content"
 }
