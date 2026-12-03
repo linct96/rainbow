@@ -1107,9 +1107,13 @@ render_node_uri() {
   jq -r --arg share_label "$label" '
     def is_ws: .type == "ws" or .type == "tunnel-quick" or .type == "tunnel-named";
     def is_cf_h2: .type == "xhttp-h2" and .cf_cdn == true;
+    def has_preferred: (.preferred_address // "") != "";
+    # 旧节点没有 preferred_port，保留原本使用的客户端端口。
+    def cf_port: if has_preferred then (.preferred_port // .client_port // 443)
+                 else (.client_port // 443) end;
     def fmt_host: if (contains(":") and (startswith("[") | not)) then "[" + . + "]" else . end;
     ((if (is_ws or is_cf_h2) then
-        if .preferred_address != "" then .preferred_address else .sni end
+        if has_preferred then .preferred_address else .sni end
       else .address end) | fmt_host) as $host |
     ($share_label + (if .warp then "-WARP" else "" end) | @uri) as $tag |
     if .type == "raw" then
@@ -1117,12 +1121,11 @@ render_node_uri() {
     elif .type == "xhttp" then
       "vless://\(.uuid)@\($host):\(.port)?encryption=none&security=reality&sni=\(.sni)&fp=chrome&pbk=\(.public_key)&sid=\(.short_id)&type=xhttp&path=\(.path | @uri)&mode=auto#\($tag)"
     elif is_cf_h2 then
-      "vless://\(.uuid)@\($host):\(.client_port)?encryption=none&security=tls&sni=\(.sni)&fp=chrome&alpn=h2&type=xhttp&host=\(.sni)&path=\(.path | @uri)&mode=auto#\($tag)"
+      "vless://\(.uuid)@\($host):\(cf_port)?encryption=none&security=tls&sni=\(.sni)&fp=chrome&alpn=h2&type=xhttp&host=\(.sni)&path=\(.path | @uri)&mode=auto#\($tag)"
     elif (.type == "xhttp-h2" or .type == "xhttp-h3") then
       "vless://\(.uuid)@\($host):\(.port)?encryption=none&security=tls&sni=\(.sni)&alpn=\(.type | ltrimstr("xhttp-"))&type=xhttp&path=\(.path | @uri)&mode=auto#\($tag)"
     elif is_ws then
-      (if .type == "ws" then .client_port else 443 end) as $port |
-      "vless://\(.uuid)@\($host):\($port)?encryption=\(.encryption | @uri)&security=tls&sni=\(.sni)&fp=chrome&type=ws&host=\(.sni)&path=\(.path | @uri)#\($tag)"
+      "vless://\(.uuid)@\($host):\(cf_port)?encryption=\(.encryption | @uri)&security=tls&sni=\(.sni)&fp=chrome&type=ws&host=\(.sni)&path=\(.path | @uri)#\($tag)"
     elif .type == "tuic" then
       "tuic://\(.uuid):\(.password)@\($host):\(.port)?congestion_control=bbr&alpn=h3&sni=\(.sni)&udp_relay_mode=native"
       + (if .tls_mode == "self" then "&allow_insecure=1" else "" end)
@@ -1163,7 +1166,7 @@ origin_ip_hint() {
 }
 
 node_summary_line() {
-  local key=$1 node_json=$2 title egress port client_port preferred pref_host
+  local key=$1 node_json=$2 title egress port client_port preferred pref_host preferred_port
   title=$(node_type_title "$key")
   egress=$(jq -r 'if .warp then "WARP" else "直出" end' <<<"$node_json")
   port=$(jq -r '.port' <<<"$node_json")
@@ -1172,7 +1175,8 @@ node_summary_line() {
     preferred=$(jq -r '.preferred_address // ""' <<<"$node_json")
     if [[ -n "$preferred" ]]; then
       pref_host=$(format_uri_host "$preferred")
-      printf '%s  [CF 优选: %s:%s -> 源站: %s | 出站: %s]' "$title" "$pref_host" "$client_port" "$port" "$egress"
+      preferred_port=$(jq -r '.preferred_port // .client_port // 443' <<<"$node_json")
+      printf '%s  [CF 优选: %s:%s -> 源站: %s | 出站: %s]' "$title" "$pref_host" "$preferred_port" "$port" "$egress"
     else
       printf '%s  [CF: %s -> 源站: %s | 出站: %s]' "$title" "$client_port" "$port" "$egress"
     fi
@@ -1183,43 +1187,43 @@ node_summary_line() {
 
 render_cf_cdn_checklist() {
   local node_json=$1 indent=${2:-"    "}
-  local type sni port client_port preferred origin_ip ssl_hint pref_host
+  local type sni port link_port preferred origin_ip ssl_hint pref_host
   type=$(jq -r '.type' <<<"$node_json")
   sni=$(jq -r '.sni' <<<"$node_json")
   port=$(jq -r '.port' <<<"$node_json")
-  client_port=$(jq -r '.client_port' <<<"$node_json")
   preferred=$(jq -r '.preferred_address // ""' <<<"$node_json")
+  link_port=$(jq -r 'if (.preferred_address // "") != "" then (.preferred_port // .client_port // 443)
+                    else (.client_port // 443) end' <<<"$node_json")
   origin_ip=$(origin_ip_hint)
 
   ssl_hint="SSL/TLS 设为 Full (strict)"
   [[ "$type" == "xhttp-h2" ]] && ssl_hint+="，并确保开启 HTTP/2 to Origin"
 
   printf '%s1. DNS 解析：%s -> %s（开启小黄云），%s\n' "$indent" "$sni" "$origin_ip" "$ssl_hint"
-  if [[ "$port" != "$client_port" ]]; then
+  if [[ "$port" != "$link_port" ]]; then
     printf '%s2. 回源规则：Origin Rule 匹配 Hostname 等于 %s -> 目标端口改写为 %s（放行 TCP %s）\n' \
       "$indent" "$sni" "$port" "$port"
   else
-    printf '%s2. 端口一致：源站与客户端 CF 端口同为 %s，无需配置 Origin Rule（放行 TCP %s）\n' \
-      "$indent" "$port" "$port"
+    printf '%s2. 防火墙：分享链接端口与源站一致，放行 TCP %s\n' "$indent" "$port"
   fi
   if [[ -n "$preferred" ]]; then
     pref_host=$(format_uri_host "$preferred")
-    printf '%s3. 优选地址：客户端连 %s:%s（SNI 仍为 %s），以上 CF 配置仍绑定在 %s\n' \
-      "$indent" "$pref_host" "$client_port" "$sni" "$sni"
+    printf '%s3. 优选地址：客户端连 %s:%s（SNI 仍为 %s）\n' "$indent" "$pref_host" "$link_port" "$sni"
   else
-    printf '%s3. 优选域名：如需优选域名/IP，可在「编辑节点」填写，无需改动上述 CF 配置\n' "$indent"
+    printf '%s3. 优选域名：如需优选域名/IP，可在「编辑节点」填写\n' "$indent"
   fi
 }
 
 render_deploy_tips() {
   local key=$1 node_json=$2
-  local type title sni port address preferred origin_ip transport pref_host addr_host
+  local type title sni port address preferred origin_ip transport pref_host addr_host preferred_port
   type=$(jq -r '.type' <<<"$node_json")
   title=$(node_type_title "$key")
   sni=$(jq -r '.sni // ""' <<<"$node_json")
   port=$(jq -r '.port' <<<"$node_json")
   address=$(jq -r '.address // ""' <<<"$node_json")
   preferred=$(jq -r '.preferred_address // ""' <<<"$node_json")
+  preferred_port=$(jq -r '.preferred_port // 443' <<<"$node_json")
   origin_ip=$(origin_ip_hint)
 
   if is_cf_cdn_node "$node_json"; then
@@ -1251,8 +1255,8 @@ render_deploy_tips() {
         "$sni" "$port"
       if [[ -n "$preferred" ]]; then
         pref_host=$(format_uri_host "$preferred")
-        printf '    2. 优选地址：客户端连 %s:443（SNI 仍为 %s），隧道 Hostname 仍保持 %s\n' \
-          "$pref_host" "$sni" "$sni"
+        printf '    2. 优选地址：客户端连 %s:%s（SNI 仍为 %s），隧道 Hostname 仍保持 %s\n' \
+          "$pref_host" "$preferred_port" "$sni" "$sni"
       else
         printf '    2. 优选域名：如需优选域名/IP，可在「编辑节点」填写，无需改动隧道路由\n'
       fi
@@ -1261,7 +1265,7 @@ render_deploy_tips() {
       if [[ -n "$preferred" ]]; then
         pref_host=$(format_uri_host "$preferred")
         printf '  • %s\n' "$title"
-        printf '    1. 优选地址：客户端连 %s:443（SNI 为临时域名 %s）\n' "$pref_host" "$sni"
+        printf '    1. 优选地址：客户端连 %s:%s（SNI 为临时域名 %s）\n' "$pref_host" "$preferred_port" "$sni"
       fi
       ;;
   esac
@@ -1270,7 +1274,7 @@ render_deploy_tips() {
 render_edit_tips() {
   local orig_json=$1 draft_json=$2
   local type old_cf new_cf old_sni new_sni old_port new_port old_cport new_cport
-  local old_pref new_pref old_addr new_addr origin_ip transport pref_host addr_host
+  local old_pref new_pref old_pref_port new_pref_port old_addr new_addr origin_ip transport pref_host addr_host
   local -a lines=()
 
   type=$(jq -r '.type' <<<"$draft_json")
@@ -1280,10 +1284,12 @@ render_edit_tips() {
   new_sni=$(jq -r '.sni // ""' <<<"$draft_json")
   old_port=$(jq -r '.port' <<<"$orig_json")
   new_port=$(jq -r '.port' <<<"$draft_json")
-  old_cport=$(jq -r '.client_port // ""' <<<"$orig_json")
-  new_cport=$(jq -r '.client_port // ""' <<<"$draft_json")
+  old_cport=$(jq -r '.client_port // 443' <<<"$orig_json")
+  new_cport=$(jq -r '.client_port // 443' <<<"$draft_json")
   old_pref=$(jq -r '.preferred_address // ""' <<<"$orig_json")
   new_pref=$(jq -r '.preferred_address // ""' <<<"$draft_json")
+  old_pref_port=$(jq -r '.preferred_port // .client_port // 443' <<<"$orig_json")
+  new_pref_port=$(jq -r '.preferred_port // .client_port // 443' <<<"$draft_json")
   old_addr=$(jq -r '.address // ""' <<<"$orig_json")
   new_addr=$(jq -r '.address // ""' <<<"$draft_json")
   origin_ip=$(origin_ip_hint)
@@ -1299,59 +1305,35 @@ render_edit_tips() {
     else
       lines+=("已切回直连：请确保 ${new_addr} 指向 ${origin_ip}（关闭小黄云，仅 DNS），并放行 TCP ${new_port}")
     fi
-    lines+=("清理规则：原 Cloudflare Origin Rule（若已配置）可按需停用或删除")
   elif is_cf_cdn_node "$draft_json"; then
-    local sni_changed=0 port_changed=0 cport_changed=0 pref_changed=0
-    [[ "$old_sni" != "$new_sni" ]] && sni_changed=1
-    [[ "$old_port" != "$new_port" ]] && port_changed=1
-    [[ "$old_cport" != "$new_cport" ]] && cport_changed=1
-    [[ "$old_pref" != "$new_pref" ]] && pref_changed=1
+    local pref_changed=0 link_port=$new_cport
+    [[ "$old_pref" != "$new_pref" || ( -n "$new_pref" && "$old_pref_port" != "$new_pref_port" ) ]] && pref_changed=1
+    [[ -z "$new_pref" ]] || link_port=$new_pref_port
 
-    if (( sni_changed )); then
-      if [[ "$new_port" != "$new_cport" ]]; then
-        lines+=("DNS 与规则：将新域名 ${new_sni} 指向 ${origin_ip}（开启小黄云），并配置 Origin Rule 匹配 Hostname 等于 ${new_sni} -> 目标端口 ${new_port}")
-      else
-        lines+=("DNS 解析：将新域名 ${new_sni} 指向 ${origin_ip}（开启小黄云），SSL/TLS 设为 Full (strict)")
-      fi
+    if [[ "$old_sni" != "$new_sni" ]]; then
+      lines+=("DNS 解析：将新域名 ${new_sni} 指向 ${origin_ip}（开启小黄云），SSL/TLS 设为 Full (strict)")
     fi
-
-    if (( port_changed || cport_changed )); then
-      if [[ "$new_port" != "$new_cport" ]]; then
-        if (( ! sni_changed )); then
-          if [[ "$old_port" == "$old_cport" ]]; then
-            lines+=("回源规则：请配置 Origin Rule，匹配 Hostname 等于 ${new_sni} -> 目标端口改写为 ${new_port}（放行 TCP ${new_port}）")
-          elif (( port_changed )); then
-            lines+=("回源规则：请将 Origin Rule（Hostname 等于 ${new_sni}）目标端口改为 ${new_port}（放行 TCP ${new_port}）")
-          fi
-        elif (( port_changed )); then
-          lines+=("防火墙：源站监听端口已变更为 ${new_port}，请放行 TCP ${new_port}")
-        fi
-      else
-        if [[ "$old_port" != "$old_cport" ]]; then
-          lines+=("回源规则：源站与客户端 CF 端口已同为 ${new_port}，可移除原 Origin Rule（放行 TCP ${new_port}）")
-        elif (( port_changed )); then
-          lines+=("端口变更：源站与客户端 CF 端口已同步为 ${new_port}，请放行 TCP ${new_port}")
-        fi
+    if [[ "$old_sni" != "$new_sni" || "$old_port" != "$new_port" || "$old_cport" != "$new_cport" ]] || (( pref_changed )); then
+      if [[ "$link_port" != "$new_port" ]]; then
+        lines+=("回源规则：确认 Origin Rule 将 ${new_sni} 的目标端口设为 ${new_port}（放行 TCP ${new_port}）")
+      elif [[ "$old_port" != "$new_port" ]]; then
+        lines+=("防火墙：放行 TCP ${new_port}；若已有 Origin Rule，确认其目标端口也是 ${new_port}")
       fi
     fi
 
     if (( pref_changed )); then
       if [[ -n "$new_pref" ]]; then
         pref_host=$(format_uri_host "$new_pref")
-        if (( ${#lines[@]} == 0 )); then
-          lines+=("优选地址：已切换为 ${pref_host}:${new_cport}（SNI 仍为 ${new_sni}），无需改动 CF 后台，重新导入链接即可")
-        else
-          lines+=("优选地址：已切换为 ${pref_host}:${new_cport}（SNI 仍为 ${new_sni}），以上 CF 规则仍绑定在 ${new_sni}，完成后重新导入链接")
-        fi
+        lines+=("优选地址：客户端改连 ${pref_host}:${link_port}（SNI 为 ${new_sni}），请重新导入链接")
       else
-        if (( ${#lines[@]} == 0 )); then
-          lines+=("优选地址：已清空优选并还原为 ${new_sni}:${new_cport}，无需改动 CF 后台，重新导入链接即可")
-        else
-          lines+=("优选地址：已清空优选并还原为 ${new_sni}:${new_cport}，以上 CF 规则完成后重新导入链接")
-        fi
+        lines+=("优选地址：已清空，客户端改连 ${new_sni}:${link_port}，请重新导入链接")
       fi
-    elif (( cport_changed )); then
-      lines+=("客户端端口：连接端口已更新为 ${new_cport}，请重新导入分享链接")
+    elif [[ "$old_cport" != "$new_cport" ]]; then
+      if [[ -n "$new_pref" ]]; then
+        lines+=("客户端 CF 端口：默认域名端口改为 ${new_cport}，优选链接仍使用 ${link_port}")
+      else
+        lines+=("客户端端口：连接端口已更新为 ${link_port}，请重新导入分享链接")
+      fi
     fi
   else
     case "$type" in
@@ -1367,34 +1349,16 @@ render_edit_tips() {
           fi
         fi
         ;;
-      tunnel-named)
-        if [[ "$old_sni" != "$new_sni" || "$old_port" != "$new_port" ]]; then
+      tunnel-quick|tunnel-named)
+        if [[ "$type" == "tunnel-named" && ( "$old_sni" != "$new_sni" || "$old_port" != "$new_port" ) ]]; then
           lines+=("隧道路由：请同步更新 Cloudflare Zero Trust Published Application 为 ${new_sni} -> http://127.0.0.1:${new_port}")
         fi
-        if [[ "$old_pref" != "$new_pref" ]]; then
+        if [[ "$old_pref" != "$new_pref" || ( -n "$new_pref" && "$old_pref_port" != "$new_pref_port" ) ]]; then
           if [[ -n "$new_pref" ]]; then
             pref_host=$(format_uri_host "$new_pref")
-            if (( ${#lines[@]} == 0 )); then
-              lines+=("优选地址：已切换为 ${pref_host}:443（SNI 仍为 ${new_sni}），无需改动隧道路由，重新导入链接即可")
-            else
-              lines+=("优选地址：已切换为 ${pref_host}:443（SNI 仍为 ${new_sni}），隧道 Hostname 仍保持 ${new_sni}，完成后重新导入链接")
-            fi
+            lines+=("优选地址：客户端改连 ${pref_host}:${new_pref_port}（SNI 和 WebSocket Host 为 ${new_sni}），请重新导入链接")
           else
-            if (( ${#lines[@]} == 0 )); then
-              lines+=("优选地址：已清空优选并还原为 ${new_sni}:443，无需改动隧道路由，重新导入链接即可")
-            else
-              lines+=("优选地址：已清空优选并还原为 ${new_sni}:443，以上隧道路由更新后重新导入链接")
-            fi
-          fi
-        fi
-        ;;
-      tunnel-quick)
-        if [[ "$old_pref" != "$new_pref" ]]; then
-          if [[ -n "$new_pref" ]]; then
-            pref_host=$(format_uri_host "$new_pref")
-            lines+=("优选地址：已切换为 ${pref_host}:443（SNI 为临时域名 ${new_sni}），重新导入链接即可")
-          else
-            lines+=("优选地址：已清空优选并还原为临时域名 ${new_sni}:443，重新导入链接即可")
+            lines+=("优选地址：已清空，客户端改连 ${new_sni}:443，请重新导入链接")
           fi
         fi
         ;;
@@ -1665,6 +1629,19 @@ prompt_optional_address() {
   done
 }
 
+prompt_preferred_port() {
+  local default_port=${1:-443} value
+  while true; do
+    value=$(ui_input "优选地址端口（留空默认 443）：" "$default_port") || return 1
+    value=${value:-443}
+    if valid_port "$value"; then
+      printf '%s\n' "$((10#$value))"
+      return 0
+    fi
+    ui_warn "端口号必须在 1-65535 之间"
+  done
+}
+
 generate_vless_enc() {
   local out dec enc
   out=$("$XRAY_BIN" vlessenc) || return 1
@@ -1764,13 +1741,14 @@ manage_edit_node() {
       printf '\n'
     fi
 
-    local address sni path warp preferred tls_mode enc client_port cf_cdn warp_label enc_label pref_label
+    local address sni path warp preferred tls_mode enc client_port cf_cdn warp_label enc_label pref_label preferred_port
     port=$(jq -r '.port' <<<"$draft_json")
     address=$(jq -r '.address // ""' <<<"$draft_json")
     sni=$(jq -r '.sni // ""' <<<"$draft_json")
     path=$(jq -r '.path // ""' <<<"$draft_json")
     warp=$(jq -r '.warp' <<<"$draft_json")
     preferred=$(jq -r '.preferred_address // ""' <<<"$draft_json")
+    preferred_port=$(jq -r '.preferred_port // .client_port // 443' <<<"$draft_json")
     tls_mode=$(jq -r '.tls_mode // ""' <<<"$draft_json")
     enc=$(jq -r '.encryption // "none"' <<<"$draft_json")
     cf_cdn=$(jq -r '.cf_cdn // false' <<<"$draft_json")
@@ -1809,6 +1787,9 @@ manage_edit_node() {
             "客户端 CF 端口   : ${client_port}"
             "服务域名         : ${sni}"
             "优选域名/IP      : ${pref_label}"
+          )
+          [[ -n "$preferred" ]] && items+=("优选地址端口     : ${preferred_port}")
+          items+=(
             "XHTTP 路径       : ${path}"
             "WARP 出站        : ${warp_label}"
             "重置凭据 (UUID)"
@@ -1842,27 +1823,23 @@ manage_edit_node() {
           "客户端 CF 端口   : ${client_port}"
           "服务域名         : ${sni}"
           "优选域名/IP      : ${pref_label}"
+        )
+        [[ -n "$preferred" ]] && items+=("优选地址端口     : ${preferred_port}")
+        items+=(
           "WebSocket 路径   : ${path}"
           "VLESS ENC        : ${enc_label}"
           "WARP 出站        : ${warp_label}"
           "重置凭据 (UUID)"
         )
         ;;
-      tunnel-quick)
-        items=(
+      tunnel-quick|tunnel-named)
+        [[ "$type" == "tunnel-named" ]] && items+=("固定隧道域名     : ${sni}")
+        items+=(
           "本地回源端口     : ${port}"
           "优选域名/IP      : ${pref_label}"
-          "WebSocket 路径   : ${path}"
-          "VLESS ENC        : ${enc_label}"
-          "WARP 出站        : ${warp_label}"
-          "重置凭据 (UUID)"
         )
-        ;;
-      tunnel-named)
-        items=(
-          "固定隧道域名     : ${sni}"
-          "优选域名/IP      : ${pref_label}"
-          "本地回源端口     : ${port}"
+        [[ -n "$preferred" ]] && items+=("优选地址端口     : ${preferred_port}")
+        items+=(
           "WebSocket 路径   : ${path}"
           "VLESS ENC        : ${enc_label}"
           "WARP 出站        : ${warp_label}"
@@ -1930,7 +1907,15 @@ manage_edit_node() {
 
       "优选域名/IP"*)
         new_val=$(prompt_optional_address "优选域名/IP（留空还原默认域名）：" "$preferred" "可选") || continue
-        draft_json=$(jq -c --arg pref "$new_val" '.preferred_address = $pref' <<<"$draft_json")
+        draft_json=$(jq -c --arg pref "$new_val" '
+          (if $pref == "" then del(.preferred_port)
+           elif (.preferred_address // "") == "" then .preferred_port = 443
+           else . end) | .preferred_address = $pref' <<<"$draft_json")
+        ;;
+
+      "优选地址端口"*)
+        new_val=$(prompt_preferred_port "$preferred_port") || continue
+        draft_json=$(jq -c --argjson p "$new_val" '.preferred_port = $p' <<<"$draft_json")
         ;;
 
       "REALITY 伪装域名"*|"TLS 域名"*|"服务域名"*|"固定隧道域名"*|"TLS SNI"*)
@@ -2007,13 +1992,20 @@ manage_edit_node() {
           ui_info "未作任何修改。"
           return 0
         fi
-        if [[ $(jq -r '.warp' <<<"$draft_json") == "true" ]]; then
-          ensure_warp || { ui_pause; continue; }
-        fi
-        if ! save_and_apply_node "$key" "$core" "$draft_json" "$orig_json"; then
-          ui_error "应用失败，已恢复原节点配置。"
-          ui_pause
-          continue
+        if [[ "$core" == "xray" ]] &&
+          jq -en --argjson old "$orig_json" --argjson new "$draft_json" '
+            def server: del(.client_port, .preferred_address, .preferred_port);
+            ($old | server) == ($new | server)' >/dev/null; then
+          nodes_set "$key" "$draft_json"
+        else
+          if [[ $(jq -r '.warp' <<<"$draft_json") == "true" ]]; then
+            ensure_warp || { ui_pause; continue; }
+          fi
+          if ! save_and_apply_node "$key" "$core" "$draft_json" "$orig_json"; then
+            ui_error "应用失败，已恢复原节点配置。"
+            ui_pause
+            continue
+          fi
         fi
 
         local new_port edit_tips
@@ -2254,6 +2246,7 @@ deploy_nodes_interactive() {
   for t in "${selected_types[@]}"; do
     local port address="" sni="" path="" uuid="" password="" priv="" pub="" sid=""
     local preferred="" tls_mode="" cert_sha256="" cf_cdn="false" node_json cert_domain
+    local dec="none" enc="none" preferred_port=443
 
     case "$t" in
       raw|xhttp)
@@ -2367,6 +2360,21 @@ deploy_nodes_interactive() {
         ;;
     esac
 
+    if [[ -n "$preferred" ]]; then
+      preferred_port=$(prompt_preferred_port) || return 0
+    fi
+
+    case "$t" in
+      ws|tunnel-quick|tunnel-named)
+        if ui_confirm "$(node_type_title "$t") 是否启用 VLESS ENC？（需客户端支持，默认关闭）" false; then
+          IFS=$'\t' read -r dec enc < <(generate_vless_enc) || {
+            ui_error "生成 VLESS ENC 密钥失败"
+            return 1
+          }
+        fi
+        ;;
+    esac
+
     if [[ "$t" == "tuic" || "$t" == "anytls" || "$t" == "hysteria2" ]]; then
       node_json=$(jq -n \
         --arg type "$t" --argjson port "$port" --arg address "$address" --argjson warp "$warp" \
@@ -2382,17 +2390,19 @@ deploy_nodes_interactive() {
         --arg type "$t" --argjson port "$port" --arg address "$address" --argjson warp "$warp" \
         --arg uuid "$uuid" --arg sni "$sni" --arg path "$path" \
         --arg private_key "$priv" --arg public_key "$pub" --arg short_id "$sid" \
-        --arg preferred_address "$preferred" --argjson cf_cdn "$cf_cdn" '
+        --arg preferred_address "$preferred" --argjson cf_cdn "$cf_cdn" \
+        --arg decryption "$dec" --arg encryption "$enc" --argjson preferred_port "$preferred_port" '
         {
           core: "xray", type: $type, port: $port, warp: $warp,
           uuid: $uuid, sni: $sni, path: $path,
           private_key: $private_key, public_key: $public_key, short_id: $short_id,
-          decryption: "none", encryption: "none", preferred_address: $preferred_address
-        } + if $type == "ws" then {client_port: 443}
-            elif $type == "xhttp-h2" then
-              {cf_cdn: $cf_cdn, client_port: 443} + (if $cf_cdn then {} else {address: $address} end)
-            elif $type == "tunnel-quick" or $type == "tunnel-named" then {}
-            else {address: $address} end')
+          decryption: $decryption, encryption: $encryption, preferred_address: $preferred_address
+        } + (if $type == "ws" then {client_port: 443}
+             elif $type == "xhttp-h2" then
+               {cf_cdn: $cf_cdn, client_port: 443} + (if $cf_cdn then {} else {address: $address} end)
+             elif $type == "tunnel-quick" or $type == "tunnel-named" then {}
+             else {address: $address} end)
+          + (if $preferred_address != "" then {preferred_port: $preferred_port} else {} end)')
     fi
     draft_nodes=$(jq --arg k "$t" --argjson v "$node_json" '.[$k] = $v' <<<"$draft_nodes")
   done
