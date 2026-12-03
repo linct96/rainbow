@@ -33,7 +33,7 @@ assert_eq() {
 
 default_host_prefix() { printf 'sg-oracle\n'; }
 
-assert_eq 'cdn' "$(node_host_prefix() { printf 'bad.host\n'; }; node_subdomain_label cdn example.com)" \
+assert_eq 'h3' "$(node_host_prefix() { printf 'bad.host\n'; }; node_subdomain_label h3 example.com)" \
   "不能用作一级子域名的节点前缀不应拼入域名"
 assert_eq 'tunnel' "$(node_host_prefix() { printf 'edge-\n'; }; node_subdomain_label tunnel example.com)" \
   "节点前缀本身无效时，即使拼接后缀后合法也应回退"
@@ -489,7 +489,7 @@ PUBLIC_IPV6="2001:db8::1"
 h3_ip_out=$(deploy_nodes_interactive </dev/null 2>&1)
 PUBLIC_IPV6=""
 assert_eq "1.2.3.4" "$(nodes_read | jq -r '.["xhttp-h3"].address')" "XHTTP-H3 默认连接地址应为公网 IP"
-assert_eq "sg-oracle-cdn.example.com" "$(nodes_read | jq -r '.["xhttp-h3"].sni')" "XHTTP-H3 TLS SNI 应使用节点前缀加 -cdn"
+assert_eq "sg-oracle-h3.example.com" "$(nodes_read | jq -r '.["xhttp-h3"].sni')" "XHTTP-H3 TLS SNI 应使用节点前缀加 -h3"
 [[ "$h3_ip_out" == *"已默认直连 IP（1.2.3.4），无需配置 DNS 解析"* ]] \
   || { echo "XHTTP-H3 使用 IP 时应提示直连无需 DNS 解析: $h3_ip_out" >&2; exit 1; }
 
@@ -510,12 +510,12 @@ chmod +x "$BIN_DIR/gum"
 h3_dom_out=$(deploy_nodes_interactive </dev/null 2>&1)
 PUBLIC_IPV4="1.2.3.4"
 assert_eq "edge.example.net" "$(nodes_read | jq -r '.["xhttp-h3"].address')" "手动填域名时 XHTTP-H3 连接地址应为该域名"
-assert_eq "sg-oracle-cdn.example.com" "$(nodes_read | jq -r '.["xhttp-h3"].sni')" "手动填连接域名不应改动 XHTTP-H3 的 ACME SNI"
+assert_eq "sg-oracle-h3.example.com" "$(nodes_read | jq -r '.["xhttp-h3"].sni')" "手动填连接域名不应改动 XHTTP-H3 的 ACME SNI"
 [[ "$h3_dom_out" == *"请确认 edge.example.net 已解析到服务器 IP"* && "$h3_dom_out" != *"无需配置 DNS 解析"* ]] \
   || { echo "XHTTP-H3 手动填域名时应提醒确认 DNS 解析: $h3_dom_out" >&2; exit 1; }
 
 # 4.10 编辑 XHTTP-H3 菜单回归测试：连接地址与 TLS 域名互不悄悄联动覆盖
-nodes_write "$(nodes_read | jq '.["xhttp-h3"].address = "1.2.3.4"')"
+nodes_write "$(nodes_read | jq '.["xhttp-h3"] |= (.address = "1.2.3.4" | .sni = "sg-oracle-cdn.example.com")')"
 cat > "$BIN_DIR/gum" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -826,8 +826,8 @@ h2_deploy_out=$(
   }
   deploy_nodes_interactive </dev/null
 )
-assert_eq '198.51.100.10,sg-oracle-cdn.example.com' \
-  "$(nodes_read | jq -r '.["xhttp-h2"] | [.address, .sni] | join(",")')" "H2 复用公网 IP，SNI 使用节点前缀加 -cdn"
+assert_eq '198.51.100.10,sg-oracle-h2.example.com' \
+  "$(nodes_read | jq -r '.["xhttp-h2"] | [.address, .sni] | join(",")')" "H2 复用公网 IP，SNI 使用节点前缀加 -h2"
 h2_port=$(nodes_read | jq -r '.["xhttp-h2"].port')
 h3_port=$(nodes_read | jq -r '.["xhttp-h3"].port')
 [[ "$h2_deploy_out" == *"TCP 端口 $h2_port"* && "$h2_deploy_out" == *"UDP 端口 $h3_port"* ]] \
@@ -842,7 +842,7 @@ h2_edit_out=$(manage_edit_node </dev/null 2>&1)
 [[ "$h2_edit_out" == *"TLS 域名不受当前 ACME 证书覆盖：h2.other.net"* &&
    "$h2_edit_out" == *"TLS 域名不受当前 ACME 证书覆盖：deep.h2.example.com"* ]] \
   || { echo "H2 编辑应拒绝证书覆盖范围外的 SNI: $h2_edit_out" >&2; exit 1; }
-assert_eq 'sg-oracle-cdn.example.com' "$(nodes_read | jq -r '.["xhttp-h2"].sni')" "非法 H2 SNI 不得保存"
+assert_eq 'sg-oracle-h2.example.com' "$(nodes_read | jq -r '.["xhttp-h2"].sni')" "非法 H2 SNI 不得保存"
 printf '%s\n' 'xhttp-h2 | mock' 'TLS 域名' '保存并应用' > "$MOCK_STATE/gum_choose_queue"
 printf '%s\n' 'Alt.Example.com' > "$MOCK_STATE/gum_input_queue"
 manage_edit_node </dev/null >/dev/null 2>&1
@@ -914,7 +914,7 @@ status_empty=$(gum() { printf '%s\n' "${!#}"; }; show_status_bar | strip_ansi_ou
   custom_uri=$(render_node_uri tcp "$sample_tcp")
   [[ "$custom_uri" == *"#tokyo-01-TCP" ]] \
     || { echo "分享链接应立即使用新的自定义节点前缀: $custom_uri" >&2; exit 1; }
-  assert_eq "tokyo-01-cdn" "$(node_subdomain_label cdn example.com)" "新建节点子域名应使用新的自定义前缀"
+  assert_eq "tokyo-01-h2" "$(node_subdomain_label h2 example.com)" "新建节点子域名应使用新的自定义前缀"
 
   # 通过菜单恢复默认主机名
   printf '%s\n' "恢复默认主机名" "返回主菜单" > "$MOCK_STATE/prefix_choose_queue"
@@ -927,6 +927,115 @@ status_empty=$(gum() { printf '%s\n' "${!#}"; }; show_status_bar | strip_ansi_ou
   reset_panel=$(show_status_bar | strip_ansi_out)
   [[ "$reset_panel" == *"前缀   sg-oracle (默认)"* ]] \
     || { echo "恢复默认后主面板应重新标注 (默认): $reset_panel" >&2; exit 1; }
+)
+
+# 4.18 快速引导第一步：提醒设置简洁节点前缀、留空沿用、超长重填与 Esc 退出
+(
+  titles_log="$MOCK_STATE/onboarding_titles"
+  deploy_log="$MOCK_STATE/onboarding_deploy"
+  ui_title() { printf '%s\n' "$1" >> "$titles_log"; }
+  ui_confirm() { return 1; }
+  has_valid_acme() { return 1; }
+  deploy_nodes_interactive() {
+    printf '%s|%s|%s\n' "$1" "$2" "$(node_host_prefix)" >> "$deploy_log"
+  }
+  gum() {
+    case "${1:-}" in
+      style) printf '%s\n' "${!#}" ;;
+      input)
+        local line
+        IFS= read -r line < "$MOCK_STATE/onboarding_input_queue"
+        tail -n +2 "$MOCK_STATE/onboarding_input_queue" > "$MOCK_STATE/onboarding_input_queue.tmp"
+        mv "$MOCK_STATE/onboarding_input_queue.tmp" "$MOCK_STATE/onboarding_input_queue"
+        [[ "$line" == "__ESC__" ]] && return 130
+        printf '%s\n' "$line"
+        ;;
+    esac
+  }
+
+  # 4.18a 留空直接沿用默认主机名，且展示简洁前缀提醒与 1/4~4/4 步骤标题
+  rm -f "$NODE_PREFIX_FILE" "$titles_log" "$deploy_log"
+  printf '%s\n' "" > "$MOCK_STATE/onboarding_input_queue"
+  ob_keep_out=$(onboarding_wizard 2>&1)
+  [[ "$ob_keep_out" == *"建议设置一个简洁的前缀"* ]] \
+    || { echo "引导第一步应提醒用户设置简洁前缀: $ob_keep_out" >&2; exit 1; }
+  assert_eq "sg-oracle" "$(node_host_prefix)" "引导第一步留空应沿用默认主机名"
+  if has_custom_node_prefix; then
+    echo "引导第一步留空沿用默认主机名时不应写入自定义前缀文件" >&2; exit 1
+  fi
+  assert_eq $'快速引导 (1/4) · 节点前缀\n快速引导 (2/4) · 域名与证书' "$(cat "$titles_log")" "引导前两步标题应为 1/4 与 2/4"
+  assert_eq "快速引导 (3/4) · 选择节点|快速引导 (4/4) · 参数确认与部署|sg-oracle" "$(cat "$deploy_log")" "引导后两步应传入 3/4 与 4/4 并沿用当前前缀"
+
+  # 4.18b 输入含点号、首尾连字符、非法字符或超长前缀均提示重填，再输入合法简洁前缀立即生效
+  rm -f "$NODE_PREFIX_FILE" "$titles_log" "$deploy_log"
+  long_prefix=$(printf 'a%.0s' {1..25})
+  max_prefix=$(printf 'a%.0s' {1..24})
+  for bad_p in "jp.sg" "-jp" "jp-" "jp_sg" "日本" "$long_prefix"; do
+    if valid_node_prefix "$bad_p"; then
+      echo "节点前缀应拒绝非法值: $bad_p" >&2; exit 1
+    fi
+  done
+  for ok_p in "a" "jp1" "jp-sg" "SG-01" "$max_prefix"; do
+    valid_node_prefix "$ok_p" || { echo "节点前缀应接受合法值: $ok_p" >&2; exit 1; }
+  done
+  printf '%s\n' "jp.sg" "$long_prefix" "  jp-1  " > "$MOCK_STATE/onboarding_input_queue"
+  ob_set_out=$(onboarding_wizard 2>&1)
+  [[ "$ob_set_out" == *"仅支持字母、数字和连字符 -"* ]] \
+    || { echo "引导第一步输入非法前缀应提示仅支持字母、数字和连字符: $ob_set_out" >&2; exit 1; }
+  assert_eq "jp-1" "$(node_host_prefix)" "引导第一步设置简洁前缀后应去除空格并保存"
+  has_custom_node_prefix || { echo "引导第一步设置后应标记为自定义前缀" >&2; exit 1; }
+  assert_eq "快速引导 (3/4) · 选择节点|快速引导 (4/4) · 参数确认与部署|jp-1" "$(cat "$deploy_log")" "后续部署步骤应立即使用新前缀"
+
+  # 4.18c 在第一步按 Esc 应直接退出引导，不进入后续步骤且不改动已保存前缀
+  : > "$titles_log"
+  : > "$deploy_log"
+  printf '%s\n' "__ESC__" > "$MOCK_STATE/onboarding_input_queue"
+  onboarding_wizard >/dev/null 2>&1
+  assert_eq "快速引导 (1/4) · 节点前缀" "$(cat "$titles_log")" "第一步按 Esc 后不应继续进入第二步"
+  [[ ! -s "$deploy_log" ]] || { echo "第一步按 Esc 后不应进入节点部署步骤" >&2; exit 1; }
+  assert_eq "jp-1" "$(node_host_prefix)" "第一步按 Esc 不应覆盖已有前缀"
+
+  # 4.18d 替换目标文件失败时：保留旧前缀、清理临时文件、报错并中止引导
+  : > "$titles_log"
+  : > "$deploy_log"
+  printf '%s\n' "us-2" > "$MOCK_STATE/onboarding_input_queue"
+  ob_fail_rc=0
+  ob_fail_out=$(
+    mv() {
+      [[ "${!#}" == "$NODE_PREFIX_FILE" ]] && return 1
+      command mv "$@"
+    }
+    onboarding_wizard 2>&1
+  ) || ob_fail_rc=$?
+  [[ "$ob_fail_rc" -ne 0 ]] || { echo "替换前缀文件失败时引导应返回非零退出码" >&2; exit 1; }
+  [[ "$ob_fail_out" == *"保存节点前缀失败"* ]] \
+    || { echo "替换前缀文件失败时应输出错误提示: $ob_fail_out" >&2; exit 1; }
+  assert_eq "jp-1" "$(node_host_prefix)" "替换前缀文件失败时必须完整保留旧前缀，不得清空或回退主机名"
+  assert_eq "快速引导 (1/4) · 节点前缀" "$(cat "$titles_log")" "替换前缀文件失败后不得继续进入后续引导步骤"
+  [[ ! -s "$deploy_log" ]] || { echo "替换前缀文件失败后不得继续部署节点" >&2; exit 1; }
+  leftover_tmp=$(find "$RAINBOW_HOME" -maxdepth 1 -name 'prefix.*' 2>/dev/null || true)
+  [[ -z "$leftover_tmp" ]] || { echo "替换前缀文件失败后应清理临时文件: $leftover_tmp" >&2; exit 1; }
+
+  # 4.18e 写入临时文件失败（例如路径不可写/磁盘满）：不得破坏旧前缀，且不得继续引导
+  : > "$titles_log"
+  : > "$deploy_log"
+  printf '%s\n' "us-3" > "$MOCK_STATE/onboarding_input_queue"
+  ob_write_fail_rc=0
+  ob_write_fail_out=$(
+    # shellcheck disable=SC2329
+    mktemp() { printf '%s/missing-dir/prefix.tmp\n' "$RAINBOW_HOME"; }
+    onboarding_wizard 2>&1
+  ) || ob_write_fail_rc=$?
+  [[ "$ob_write_fail_rc" -ne 0 ]] || { echo "写入临时文件失败时引导应返回非零退出码" >&2; exit 1; }
+  [[ "$ob_write_fail_out" == *"保存节点前缀失败"* ]] \
+    || { echo "写入临时文件失败时应输出错误提示: $ob_write_fail_out" >&2; exit 1; }
+  assert_eq "jp-1" "$(node_host_prefix)" "写入临时文件失败时必须保留旧前缀"
+  assert_eq "快速引导 (1/4) · 节点前缀" "$(cat "$titles_log")" "写入临时文件失败后不得进入后续步骤"
+  [[ ! -s "$deploy_log" ]] || { echo "写入临时文件失败后不得继续部署节点" >&2; exit 1; }
+  leftover_tmp=$(find "$RAINBOW_HOME" -maxdepth 1 -name 'prefix.*' 2>/dev/null || true)
+  [[ -z "$leftover_tmp" ]] || { echo "写入临时文件失败后应清理临时文件: $leftover_tmp" >&2; exit 1; }
+
+  rm -f "$NODE_PREFIX_FILE"
 )
 
 echo "==> 全部检查通过！"

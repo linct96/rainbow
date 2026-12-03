@@ -290,9 +290,8 @@ trim_whitespace() {
 
 valid_node_prefix() {
   local p=${1:-}
-  [[ -n "$p" ]] || return 1
-  [[ "$p" != *[[:cntrl:]]* ]] || return 1
-  (( ${#p} <= 64 ))
+  (( ${#p} > 0 && ${#p} <= 24 )) || return 1
+  [[ "$p" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,22}[A-Za-z0-9])?$ ]]
 }
 
 default_host_prefix() {
@@ -324,16 +323,19 @@ node_host_prefix() {
 }
 
 set_node_prefix() {
-  local p
+  local p tmp
   p=$(trim_whitespace "${1:-}")
   if [[ -z "$p" ]]; then
-    rm -f "$NODE_PREFIX_FILE"
+    rm -f "$NODE_PREFIX_FILE" || return 1
     return 0
   fi
   valid_node_prefix "$p" || return 1
-  install -d -m 0700 "$RAINBOW_HOME"
-  printf '%s\n' "$p" > "$NODE_PREFIX_FILE"
-  chmod 0600 "$NODE_PREFIX_FILE"
+  install -d -m 0700 "$RAINBOW_HOME" || return 1
+  tmp=$(mktemp "${NODE_PREFIX_FILE}.XXXXXX") || return 1
+  if ! printf '%s\n' "$p" > "$tmp" || ! chmod 0600 "$tmp" || ! mv -f "$tmp" "$NODE_PREFIX_FILE"; then
+    rm -f "$tmp"
+    return 1
+  fi
 }
 
 node_subdomain_label() {
@@ -1851,7 +1853,7 @@ deploy_protocol_options() {
       printf '%s\n' \
         "xhttp-h2      |  $(node_type_title xhttp-h2)（直连 TLS，需 TCP 放行）" \
         "xhttp-h3      |  $(node_type_title xhttp-h3)（直连 QUIC，需 UDP 放行）" \
-        "ws            |  VLESS WS + Cloudflare CDN（套盾防封）"
+        "ws            |  VLESS WS TLS（套盾防封）"
     fi
     printf '%s\n' \
       "tunnel-quick  |  Cloudflare 临时隧道（免域名穿透，测试用）" \
@@ -1977,7 +1979,7 @@ deploy_nodes_interactive() {
         port=$(random_port "$draft_nodes")
         address=$public_ip
         cert_domain=$(acme_domain)
-        sni="$(node_subdomain_label cdn "$cert_domain").$cert_domain"
+        sni="$(node_subdomain_label "${t#xhttp-}" "$cert_domain").$cert_domain"
         path="/$(random_hex 6)"
         uuid=$("$XRAY_BIN" uuid)
         if is_ip_address "$address"; then
@@ -2116,8 +2118,50 @@ deploy_nodes_interactive() {
 }
 
 onboarding_wizard() {
-  # ---- 步骤 1/3：域名与证书 ----
-  ui_title "快速引导 (1/3) · 域名与证书"
+  # ---- 步骤 1/4：节点前缀 ----
+  ui_title "快速引导 (1/4) · 节点前缀"
+  local current_prefix def_prefix input_prefix prefix_prompt input_default=""
+  current_prefix=$(node_host_prefix || true)
+  def_prefix=$(default_host_prefix || true)
+  if has_custom_node_prefix; then
+    gum style --foreground 42 "当前前缀：${current_prefix}（自定义；默认主机名：${def_prefix:-未知}）"
+  else
+    gum style --faint "当前前缀：${current_prefix:-未设置}（默认主机名）"
+  fi
+  gum style --faint "节点前缀用于生成分享链接名称（如 jp-TCP）与新建节点的默认子域名（如 jp-ws.example.com）。"
+  gum style --foreground 214 "建议设置一个简洁的前缀（仅支持字母、数字和连字符 -，不超过 24 个字符，如 jp、sg、us1），避免主机名过长导致节点名称和子域名冗长。"
+  printf '\n'
+
+  if [[ -n "$current_prefix" ]]; then
+    prefix_prompt="节点前缀（留空沿用 ${current_prefix}）："
+  else
+    prefix_prompt="节点前缀："
+  fi
+  while true; do
+    input_prefix=$(ui_input "$prefix_prompt" "$input_default" "例如 jp、sg、us1") || return 0
+    input_prefix=$(trim_whitespace "$input_prefix")
+    if [[ -z "$input_prefix" ]]; then
+      if [[ -n "$current_prefix" ]]; then
+        break
+      fi
+      ui_warn "节点前缀不能为空，请输入一个简洁的前缀"
+      input_default=""
+      continue
+    fi
+    if ! valid_node_prefix "$input_prefix"; then
+      ui_warn "节点前缀格式无效（仅支持字母、数字和连字符 -，不能以 - 开头或结尾，且不超过 24 个字符）"
+      input_default=$input_prefix
+      continue
+    fi
+    if ! set_node_prefix "$input_prefix"; then
+      ui_error "保存节点前缀失败"
+      return 1
+    fi
+    break
+  done
+
+  # ---- 步骤 2/4：域名与证书 ----
+  ui_title "快速引导 (2/4) · 域名与证书"
   if has_valid_acme; then
     gum style --foreground 42 "已检测到有效 ACME 证书 ($(acme_domain))，将自动复用。"
     printf '\n'
@@ -2155,8 +2199,8 @@ onboarding_wizard() {
     fi
   fi
 
-  # ---- 步骤 2/3 & 3/3：选择并一键部署 ----
-  deploy_nodes_interactive "快速引导 (2/3) · 选择节点" "快速引导 (3/3) · 参数确认与部署" || return 1
+  # ---- 步骤 3/4 & 4/4：选择并一键部署 ----
+  deploy_nodes_interactive "快速引导 (3/4) · 选择节点" "快速引导 (4/4) · 参数确认与部署" || return 1
 }
 
 # ==============================================================================
@@ -2276,7 +2320,7 @@ manage_node_prefix() {
     else
       gum style --faint "当前前缀：${current:-未设置}（默认主机名）"
     fi
-    gum style --faint "用于生成分享链接名称（如 ${current:-node}-TCP）与新建节点的默认子域名。"
+    gum style --faint "用于生成分享链接名称（如 ${current:-node}-TCP）与新建节点的默认子域名（仅支持字母、数字和连字符 -，不超过 24 个字符）。"
     printf '\n'
 
     local action
@@ -2296,7 +2340,7 @@ manage_node_prefix() {
           continue
         fi
         if ! valid_node_prefix "$new_prefix"; then
-          ui_error "节点前缀格式无效（不能包含控制字符，且不超过 64 个字符）"
+          ui_error "节点前缀格式无效（仅支持字母、数字和连字符 -，不能以 - 开头或结尾，且不超过 24 个字符）"
           ui_pause
           continue
         fi
@@ -2390,7 +2434,7 @@ main_menu() {
   if [[ $(nodes_read | jq 'length') -eq 0 ]]; then
     ui_title "欢迎使用 Rainbow"
     show_status_bar
-    gum style --faint "当前尚未搭建任何节点，可通过快速引导按步骤完成证书与节点部署。"
+    gum style --faint "当前尚未搭建任何节点，可通过快速引导按步骤完成节点前缀、证书与节点部署。"
     printf '\n'
     if ui_confirm "是否启动快速部署引导？（选否直接进入主菜单）" true; then
       onboarding_wizard || true
