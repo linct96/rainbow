@@ -535,9 +535,15 @@ configure_acme_interactive() {
 
   src_cert="$ACME_DATA/certificates/${domain}.crt"
   src_key="$ACME_DATA/certificates/${domain}.key"
+  [[ -s "$src_cert" && -s "$src_key" ]] || { ui_error "未生成有效的证书文件"; return 1; }
   install -m 0644 "$src_cert" "$ACME_CERT"
   install -m 0600 "$src_key" "$ACME_KEY"
   printf '%s\n' "$domain" > "$TLS_DOMAIN_FILE"
+  if ! has_valid_acme; then
+    rm -f "$ACME_CERT" "$ACME_KEY" "$TLS_DOMAIN_FILE"
+    ui_error "证书校验失败，未生效"
+    return 1
+  fi
   install_acme_timer
   systemctl is-active --quiet "$XRAY_SERVICE" && systemctl restart "$XRAY_SERVICE" || true
   systemctl is-active --quiet "$SING_BOX_SERVICE" && systemctl restart "$SING_BOX_SERVICE" || true
@@ -1394,20 +1400,48 @@ onboarding_wizard() {
   if has_valid_acme; then
     gum style --foreground 42 "已检测到有效 ACME 证书 ($(acme_domain))，将自动复用。"
     printf '\n'
+    read -r -p "按 Enter 进入下一步..." _ || true
   else
     gum style --faint "配置 Cloudflare ACME 泛域名证书后，可启用 H3 / WS CDN 节点，sing-box 也将使用正式证书。"
     gum style --faint "如果没有域名，可直接跳过，使用 REALITY / 自签 sing-box / 临时隧道。"
     printf '\n'
     if ui_confirm "是否现在申请 Cloudflare ACME 证书？" false; then
-      configure_acme_interactive || {
-        ui_warn "证书申请未完成，将继续以无 ACME 证书模式部署。"
-      }
-      printf '\n'
+      while true; do
+        if configure_acme_interactive && has_valid_acme; then
+          printf '\n'
+          read -r -p "证书已安装生效，按 Enter 进入下一步..." _ || true
+          break
+        fi
+        printf '\n'
+        ui_warn "ACME 证书未能成功安装。"
+        local retry_action
+        retry_action=$(ui_choose "请选择下一步：" \
+          "重新申请证书" \
+          "跳过证书，继续无证书部署" \
+          "退出引导，返回主菜单") || return 0
+        case "$retry_action" in
+          "重新申请证书")
+            printf '\n'
+            ;;
+          "跳过证书，继续无证书部署")
+            break
+            ;;
+          "退出引导，返回主菜单")
+            return 0
+            ;;
+        esac
+      done
     fi
   fi
 
   # ---- 步骤 2/3：选择要搭建的节点 ----
   ui_title "快速引导 (2/3) · 选择节点"
+  if has_valid_acme; then
+    gum style --foreground 42 "证书状态：ACME 已安装 ($(acme_domain), *.$(acme_domain))"
+  else
+    gum style --faint "证书状态：未配置（仅显示无需 ACME 证书的协议）"
+  fi
+  printf '\n'
   local -a proto_options=()
   local line chosen
   while IFS= read -r line; do
