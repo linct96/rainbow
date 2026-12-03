@@ -729,7 +729,7 @@ acme_renew() {
 acme_dependent_nodes() {
   nodes_read | jq -r '
     to_entries[]
-    | select(.key == "h2" or .key == "h3" or .key == "ws" or .value.tls_mode == "acme")
+    | select(.key == "xhttp-h2" or .key == "xhttp-h3" or .key == "ws" or .value.tls_mode == "acme")
     | .key
   '
 }
@@ -739,7 +739,7 @@ acme_domain_covers_nodes() {
   local domain=$1
   nodes_read | jq -e --arg d "$domain" '
     [to_entries[]
-     | select(.key == "h2" or .key == "h3" or .key == "ws" or .value.tls_mode == "acme")
+     | select(.key == "xhttp-h2" or .key == "xhttp-h3" or .key == "ws" or .value.tls_mode == "acme")
      | .value.sni // ""]
     | all(
         . == $d
@@ -851,7 +851,7 @@ manage_tls() {
         # 清理依赖 ACME 证书的节点
         local next
         next=$(nodes_read | jq 'with_entries(select(
-          (.key != "h2") and (.key != "h3") and (.key != "ws") and (.value.tls_mode != "acme")
+          (.key != "xhttp-h2") and (.key != "xhttp-h3") and (.key != "ws") and (.value.tls_mode != "acme")
         ))')
         nodes_write "$next"
         local apply_failed=0
@@ -905,8 +905,8 @@ node_type_title() {
   case "$1" in
     raw)          printf 'VLESS RAW REALITY' ;;
     xhttp)        printf 'VLESS XHTTP REALITY' ;;
-    h2)           printf 'VLESS XHTTP H2' ;;
-    h3)           printf 'VLESS XHTTP H3' ;;
+    xhttp-h2)     printf 'VLESS XHTTP H2' ;;
+    xhttp-h3)     printf 'VLESS XHTTP H3' ;;
     ws)           printf 'VLESS WS TLS' ;;
     tunnel-quick) printf 'VLESS WS 临时隧道' ;;
     tunnel-named) printf 'VLESS WS 固定隧道' ;;
@@ -921,8 +921,8 @@ node_short_tag() {
   case "$1" in
     raw)          printf 'RAW' ;;
     xhttp)        printf 'XHTTP' ;;
-    h2)           printf 'H2' ;;
-    h3)           printf 'H3' ;;
+    xhttp-h2)     printf 'H2' ;;
+    xhttp-h3)     printf 'H3' ;;
     ws)           printf 'WS' ;;
     tunnel-quick|tunnel-named) printf 'TUNNEL' ;;
     tuic)         printf 'TUIC' ;;
@@ -967,7 +967,7 @@ render_xray_config() {
     --arg acme_key "$ACME_KEY" '
     def make_inbound($k; $n):
       ($n.type) as $t |
-      ($t == "h2" or $t == "h3") as $xhttp_tls |
+      ($t == "xhttp-h2" or $t == "xhttp-h3") as $xhttp_tls |
       (if $t == "raw" then "raw"
        elif ($t == "xhttp" or $xhttp_tls) then "xhttp"
        else "ws" end) as $net |
@@ -1003,7 +1003,7 @@ render_xray_config() {
             elif $sec == "tls" then
               {tlsSettings: ({
                 certificates: [{certificateFile: $acme_cert, keyFile: $acme_key}]
-              } + if $xhttp_tls then {alpn: [$t]} else {} end)}
+              } + if $xhttp_tls then {alpn: [($t | ltrimstr("xhttp-"))]} else {} end)}
             else {} end
         ),
         sniffing: {enabled: true, destOverride: ["http", "tls", "quic"]}
@@ -1105,7 +1105,7 @@ render_node_uri() {
 
   jq -r --arg share_label "$label" --arg variant "$variant" --arg origin "$origin" '
     def is_ws: .type == "ws" or .type == "tunnel-quick" or .type == "tunnel-named";
-    def is_cf_h2: .type == "h2" and .cf_cdn == true;
+    def is_cf_h2: .type == "xhttp-h2" and .cf_cdn == true;
     def has_preferred: (.preferred_address // "") != "";
     # 旧节点没有 preferred_port，保留原本使用的客户端端口。
     def cf_port: if has_preferred then (.preferred_port // .client_port // 443)
@@ -1125,8 +1125,8 @@ render_node_uri() {
     elif is_cf_h2 then
       (if $variant == "CDN-H3" then ["h3", "packet-up"] else ["h2", "auto"] end) as $http |
       "vless://\(.uuid)@\($host):\(cf_port)?encryption=none&security=tls&sni=\(.sni)&fp=chrome&alpn=\($http[0])&type=xhttp&host=\(.sni)&path=\(.path | @uri)&mode=\($http[1])#\($tag)"
-    elif (.type == "h2" or .type == "h3") then
-      "vless://\(.uuid)@\($host):\(.port)?encryption=none&security=tls&sni=\(.sni)&alpn=\(.type)&type=xhttp&path=\(.path | @uri)&mode=auto#\($tag)"
+    elif (.type == "xhttp-h2" or .type == "xhttp-h3") then
+      "vless://\(.uuid)@\($host):\(.port)?encryption=none&security=tls&sni=\(.sni)&alpn=\(.type | ltrimstr("xhttp-"))&type=xhttp&path=\(.path | @uri)&mode=auto#\($tag)"
     elif is_ws then
       "vless://\(.uuid)@\($host):\(cf_port)?encryption=\(.encryption | @uri)&security=tls&sni=\(.sni)&fp=chrome&type=ws&host=\(.sni)&path=\(.path | @uri)#\($tag)"
     elif .type == "tuic" then
@@ -1148,7 +1148,7 @@ render_node_uri() {
 # CDN H2 节点可用多种客户端入口，均指向同一个源站入站。
 render_node_links() {
   local key=$1 node_json=$2 origin
-  if [[ "$key" != "h2" ]] || ! is_cf_cdn_node "$node_json"; then
+  if [[ "$key" != "xhttp-h2" ]] || ! is_cf_cdn_node "$node_json"; then
     render_node_uri "$key" "$node_json"
     return
   fi
@@ -1167,7 +1167,7 @@ render_node_links() {
 }
 
 is_cf_cdn_node() {
-  jq -e '.type == "ws" or (.type == "h2" and .cf_cdn == true)' <<<"$1" >/dev/null 2>&1
+  jq -e '.type == "ws" or (.type == "xhttp-h2" and .cf_cdn == true)' <<<"$1" >/dev/null 2>&1
 }
 
 format_uri_host() {
@@ -1209,7 +1209,7 @@ render_cf_cdn_checklist() {
   origin_ip=$(origin_ip_hint)
 
   ssl_hint="SSL/TLS 设为 Full (strict)"
-  [[ "$type" == "h2" ]] && ssl_hint+="，并确保开启 HTTP/2 to Origin"
+  [[ "$type" == "xhttp-h2" ]] && ssl_hint+="，并确保开启 HTTP/2 to Origin"
 
   printf '%s1. DNS 解析：%s -> %s（开启小黄云），%s\n' "$indent" "$sni" "$origin_ip" "$ssl_hint"
   if [[ "$port" != "$link_port" ]]; then
@@ -1245,9 +1245,9 @@ render_deploy_tips() {
   fi
 
   case "$type" in
-    h2|h3)
+    xhttp-h2|xhttp-h3)
       transport="TCP"
-      [[ "$type" == "h3" ]] && transport="UDP"
+      [[ "$type" == "xhttp-h3" ]] && transport="UDP"
       printf '  • %s（直连）\n' "$title"
       if is_ip_address "$address"; then
         addr_host=$(format_uri_host "$address")
@@ -1334,10 +1334,10 @@ render_edit_tips() {
     fi
   else
     case "$type" in
-      h2|h3)
+      xhttp-h2|xhttp-h3)
         if [[ "$old_port" != "$new_port" || "$old_addr" != "$new_addr" ]]; then
           transport="TCP"
-          [[ "$type" == "h3" ]] && transport="UDP"
+          [[ "$type" == "xhttp-h3" ]] && transport="UDP"
           if is_ip_address "$new_addr"; then
             addr_host=$(format_uri_host "$new_addr")
             lines+=("直连配置：客户端将直连 ${addr_host}:${new_port}，请放行 ${transport} ${new_port}")
@@ -1677,7 +1677,7 @@ show_all_nodes() {
 
 node_proto() {
   case "$1" in
-    h3|tuic|hysteria2) printf 'udp\n' ;;
+    xhttp-h3|tuic|hysteria2) printf 'udp\n' ;;
     *) printf 'tcp\n' ;;
   esac
 }
@@ -1774,7 +1774,7 @@ manage_edit_node() {
           "重置凭据 (UUID 与 REALITY 密钥)"
         )
         ;;
-      h2)
+      xhttp-h2)
         if [[ "$cf_cdn" == "true" ]]; then
           client_port=$preferred_port
           items=(
@@ -1797,7 +1797,7 @@ manage_edit_node() {
           )
         fi
         ;;
-      h3)
+      xhttp-h3)
         items=(
           "监听端口 (UDP)   : ${port}"
           "连接地址         : ${address}"
@@ -2117,8 +2117,8 @@ deploy_protocol_options() {
       "anytls        |  AnyTLS（轻量化直连）"
     if has_valid_acme; then
       printf '%s\n' \
-        "h2            |  $(node_type_title h2)（TLS / CF CDN，需 TCP 放行）" \
-        "h3            |  $(node_type_title h3)（直连 QUIC，需 UDP 放行）" \
+        "xhttp-h2      |  $(node_type_title xhttp-h2)（TLS / CF CDN，需 TCP 放行）" \
+        "xhttp-h3      |  $(node_type_title xhttp-h3)（直连 QUIC，需 UDP 放行）" \
         "ws            |  VLESS WS TLS（套盾防封）"
     fi
     printf '%s\n' \
@@ -2177,7 +2177,7 @@ deploy_nodes_interactive() {
 
   for t in "${selected_types[@]}"; do
     case "$t" in
-      raw|xhttp|h2|h3|ws|tunnel-quick|tunnel-named) need_xray=1 ;;
+      raw|xhttp|xhttp-h2|xhttp-h3|ws|tunnel-quick|tunnel-named) need_xray=1 ;;
       tuic|anytls|hysteria2) need_sb=1 ;;
     esac
   done
@@ -2191,7 +2191,7 @@ deploy_nodes_interactive() {
 
   for t in "${selected_types[@]}"; do
     case "$t" in
-      raw|xhttp|h3|tuic|anytls|hysteria2)
+      raw|xhttp|xhttp-h3|tuic|anytls|hysteria2)
         if [[ -z "$public_ip" ]]; then
           public_ip=$(prompt_address "$PUBLIC_IPV6") || return 0
         fi
@@ -2229,7 +2229,7 @@ deploy_nodes_interactive() {
         uuid=$("$XRAY_BIN" uuid)
         ;;
 
-      h3)
+      xhttp-h3)
         port=$(random_port "$draft_nodes")
         address=$public_ip
         cert_domain=$(acme_domain)
@@ -2238,9 +2238,9 @@ deploy_nodes_interactive() {
         uuid=$("$XRAY_BIN" uuid)
         ;;
 
-      ws|h2)
+      ws|xhttp-h2)
         local sub subdomain_tag=ws
-        if [[ "$t" == "h2" ]]; then
+        if [[ "$t" == "xhttp-h2" ]]; then
           cf_cdn="true"
           subdomain_tag=xhttp
         fi
@@ -2332,7 +2332,7 @@ deploy_nodes_interactive() {
           private_key: $private_key, public_key: $public_key, short_id: $short_id,
           decryption: "none", encryption: "none", preferred_address: $preferred_address
         } + (if $type == "ws" then {client_port: 443}
-             elif $type == "h2" then
+             elif $type == "xhttp-h2" then
                {cf_cdn: $cf_cdn, client_port: 443} + (if $cf_cdn then {} else {address: $address} end)
              elif $type == "tunnel-quick" or $type == "tunnel-named" then {}
              else {address: $address} end)
