@@ -48,15 +48,21 @@ pop_answer() {
 }
 
 CONFIRM_H2_CDN=0
+CONFIRM_WARP=0
 gum() {
   case "$1" in
     choose) pop_answer choose | tr ';' '\n' ;;
-    input) pop_answer input ;;
+    input) printf 'input\n' >> "$tmp/prompt-order"; pop_answer input ;;
     confirm)
       case "${!#}" in
         '是否现在申请 Cloudflare ACME 证书？'|'确认删除选中的节点？'|'确认覆盖重建？') return 0 ;;
         'VLESS XHTTP H2 是否走 Cloudflare CDN（开启小黄云 + 回源规则）？') (( CONFIRM_H2_CDN )) ;;
+        '是否让本次所选节点默认走 WARP 出站？')
+          printf 'warp\n' >> "$tmp/prompt-order"
+          (( CONFIRM_WARP ))
+          ;;
         *'是否启用 VLESS ENC？'*)
+          printf 'enc\n' >> "$tmp/prompt-order"
           printf '%s %s\n' "$2" "${!#}" >> "$tmp/enc-prompts"
           [[ -s "$tmp/enc" && "$(pop_answer enc)" == "yes" ]]
           ;;
@@ -68,6 +74,7 @@ gum() {
 }
 ui_title() { :; }
 ss() { :; }
+ip() { :; }
 detect_reality_sni() { printf 'www.kernel.org\n'; }
 configure_acme_interactive() {
   ensure_self_signed_cert
@@ -215,22 +222,34 @@ manage_edit_node </dev/null > "$tmp/edited_h2_pref"
 expect_link "$tmp/edited_h2_pref" '^vless://[^@]+@cf\.example\.org:443\?'
 assert_eq "$before_restarts" "$(<"$tmp/restarts")" "仅修改 H2 优选端口不重启"
 
-printf '==> 批量搭建时分别选择优选地址端口与 VLESS ENC\n'
-printf '%s\n' 'ws;tunnel-quick;tunnel-named' > "$tmp/choose"
+printf '==> 批量搭建时先填节点参数，再询问 WARP 和 VLESS ENC\n'
+mkdir -p "$WARP_HOME"
+printf '%s\n' 'PrivateKey = test-private' 'Address = 172.16.0.2/32' \
+  'PublicKey = test-public' 'Endpoint = 192.0.2.1:2408' > "$WGCF_PROFILE"
+CONFIRM_WARP=1
+: > "$tmp/prompt-order"
+printf '%s\n' 'ws;tunnel-quick;tunnel-named;tuic' > "$tmp/choose"
 printf '%s\n' 'jp-ws' 'ws.edge.example' '2053' '2001:db8::2' '65536' '8443' \
   'jp-tunnel.example.com' 'test-token' 'named.edge.example' '' > "$tmp/input"
 printf '%s\n' yes no yes > "$tmp/enc"
 deploy_nodes_interactive </dev/null > "$tmp/deployed_enc" 2> "$tmp/deployed_warnings"
+CONFIRM_WARP=0
+assert_eq $'input\nwarp\nenc\nenc\nenc' \
+  "$(awk '$0 != "input" || last != "input" { print } { last = $0 }' "$tmp/prompt-order")" \
+  "填完所有节点参数后统一询问 WARP，再逐一询问 ENC"
+assert_eq '[true,true,true,true,false]' \
+  "$(nodes_read | jq -c '[.ws.warp, .["tunnel-quick"].warp, .["tunnel-named"].warp, .tuic.warp, .raw.warp]')" \
+  "WARP 只应用到本次所选节点"
 expect_link "$tmp/deployed_warnings" '1-65535'
 for pair in 'ws:WS' 'tunnel-named:TUNNEL-NAMED'; do
   assert_eq 'test-dec' "$(jq -r --arg tag "rainbow-${pair%:*}" '.inbounds[] | select(.tag == $tag) | .settings.decryption' "$XRAY_CONFIG")" \
     "${pair%:*} 启用服务端解密"
-  expect_link "$tmp/deployed_enc" "^vless://[^?]+\\?encryption=test%2[Ff]enc&.*#jp-${pair#*:}$"
+  expect_link "$tmp/deployed_enc" "^vless://[^?]+\\?encryption=test%2[Ff]enc&.*#jp-${pair#*:}-WARP$"
 done
 assert_eq '["none","none"]' "$(nodes_read | jq -c '.["tunnel-quick"] | [.decryption, .encryption]')" \
   "临时隧道选择关闭时不继承前一个节点的密钥"
 expect_link "$tmp/deployed_enc" '^vless://[^@]+@ws\.edge\.example:2053\?[^#]*sni=jp-ws\.example\.com[^#]*host=jp-ws\.example\.com'
-expect_link "$tmp/deployed_enc" '^vless://[^@]+@\[2001:db8::2\]:8443\?encryption=none&[^#]*sni=fresh\.trycloudflare\.com[^#]*host=fresh\.trycloudflare\.com.*#jp-TUNNEL$'
+expect_link "$tmp/deployed_enc" '^vless://[^@]+@\[2001:db8::2\]:8443\?encryption=none&[^#]*sni=fresh\.trycloudflare\.com[^#]*host=fresh\.trycloudflare\.com.*#jp-TUNNEL-WARP$'
 expect_link "$tmp/deployed_enc" '^vless://[^@]+@named\.edge\.example:443\?[^#]*sni=jp-tunnel\.example\.com'
 
 printf '==> 编辑两种隧道的优选端口，清空优选后走隧道域名 443\n'

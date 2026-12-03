@@ -2199,11 +2199,6 @@ deploy_nodes_interactive() {
   fi
 
   ui_title "$deploy_title"
-  local warp="false"
-  if ui_confirm "是否让本次所选节点默认走 WARP 出站？" false; then
-    ensure_warp || return 1
-    warp="true"
-  fi
 
   local public_ip=$PUBLIC_IPV4 reality_sni="" need_xray=0 need_sb=0
   local quick_port="" named_token=""
@@ -2246,7 +2241,7 @@ deploy_nodes_interactive() {
   for t in "${selected_types[@]}"; do
     local port address="" sni="" path="" uuid="" password="" priv="" pub="" sid=""
     local preferred="" tls_mode="" cert_sha256="" cf_cdn="false" node_json cert_domain
-    local dec="none" enc="none" preferred_port=443
+    local preferred_port=443
 
     case "$t" in
       raw|xhttp)
@@ -2364,39 +2359,28 @@ deploy_nodes_interactive() {
       preferred_port=$(prompt_preferred_port) || return 0
     fi
 
-    case "$t" in
-      ws|tunnel-quick|tunnel-named)
-        if ui_confirm "$(node_type_title "$t") 是否启用 VLESS ENC？（需客户端支持，默认关闭）" false; then
-          IFS=$'\t' read -r dec enc < <(generate_vless_enc) || {
-            ui_error "生成 VLESS ENC 密钥失败"
-            return 1
-          }
-        fi
-        ;;
-    esac
-
     if [[ "$t" == "tuic" || "$t" == "anytls" || "$t" == "hysteria2" ]]; then
       node_json=$(jq -n \
-        --arg type "$t" --argjson port "$port" --arg address "$address" --argjson warp "$warp" \
+        --arg type "$t" --argjson port "$port" --arg address "$address" \
         --arg uuid "$uuid" --arg password "$password" --arg sni "$sni" \
         --arg tls_mode "$tls_mode" --arg cert_sha256 "$cert_sha256" '
         {
-          core: "sing-box", type: $type, port: $port, address: $address, warp: $warp,
+          core: "sing-box", type: $type, port: $port, address: $address, warp: false,
           uuid: $uuid, password: $password, sni: $sni,
           tls_mode: $tls_mode, cert_sha256: $cert_sha256
         }')
     else
       node_json=$(jq -n \
-        --arg type "$t" --argjson port "$port" --arg address "$address" --argjson warp "$warp" \
+        --arg type "$t" --argjson port "$port" --arg address "$address" \
         --arg uuid "$uuid" --arg sni "$sni" --arg path "$path" \
         --arg private_key "$priv" --arg public_key "$pub" --arg short_id "$sid" \
         --arg preferred_address "$preferred" --argjson cf_cdn "$cf_cdn" \
-        --arg decryption "$dec" --arg encryption "$enc" --argjson preferred_port "$preferred_port" '
+        --argjson preferred_port "$preferred_port" '
         {
-          core: "xray", type: $type, port: $port, warp: $warp,
+          core: "xray", type: $type, port: $port, warp: false,
           uuid: $uuid, sni: $sni, path: $path,
           private_key: $private_key, public_key: $public_key, short_id: $short_id,
-          decryption: $decryption, encryption: $encryption, preferred_address: $preferred_address
+          decryption: "none", encryption: "none", preferred_address: $preferred_address
         } + (if $type == "ws" then {client_port: 443}
              elif $type == "xhttp-h2" then
                {cf_cdn: $cf_cdn, client_port: 443} + (if $cf_cdn then {} else {address: $address} end)
@@ -2406,6 +2390,32 @@ deploy_nodes_interactive() {
     fi
     draft_nodes=$(jq --arg k "$t" --argjson v "$node_json" '.[$k] = $v' <<<"$draft_nodes")
   done
+
+  local warp=false dec enc
+  if ui_confirm "是否让本次所选节点默认走 WARP 出站？" false; then
+    warp=true
+  fi
+
+  for t in "${selected_types[@]}"; do
+    case "$t" in
+      ws|tunnel-quick|tunnel-named)
+        if ui_confirm "$(node_type_title "$t") 是否启用 VLESS ENC？（需客户端支持，默认关闭）" false; then
+          IFS=$'\t' read -r dec enc < <(generate_vless_enc) || {
+            ui_error "生成 VLESS ENC 密钥失败"
+            return 1
+          }
+          draft_nodes=$(jq --arg k "$t" --arg dec "$dec" --arg enc "$enc" \
+            '.[$k] += {decryption: $dec, encryption: $enc}' <<<"$draft_nodes") || return 1
+        fi
+        ;;
+    esac
+  done
+
+  if [[ "$warp" == true ]]; then
+    ensure_warp || return 1
+    draft_nodes=$(jq 'reduce $ARGS.positional[] as $k (. ; .[$k].warp = true)' \
+      --args "${selected_types[@]}" <<<"$draft_nodes") || return 1
+  fi
 
   nodes_write "$draft_nodes"
 
