@@ -1328,23 +1328,27 @@ generate_vless_enc() {
 
 show_all_nodes() {
   ui_title "所有节点"
-  local nodes_json keys key node_json egress port uri
+  local nodes_json rows title key node_json egress port uri
   nodes_json=$(nodes_read)
-  keys=$(jq -r 'keys[]' <<<"$nodes_json")
-  if [[ -z "$keys" ]]; then
+  rows=$(
+    jq -r 'keys_unsorted[]' <<<"$nodes_json" | while IFS= read -r key; do
+      [[ -n "$key" ]] || continue
+      printf '%s\t%s\n' "$(node_type_title "$key")" "$key"
+    done | LC_ALL=C sort
+  )
+  if [[ -z "$rows" ]]; then
     gum style --faint "当前尚未搭建任何节点。"
     return 0
   fi
 
-  while IFS= read -r key; do
-    [[ -n "$key" ]] || continue
+  while IFS=$'\t' read -r title key; do
     node_json=$(jq -c --arg k "$key" '.[$k]' <<<"$nodes_json")
     egress=$(jq -r 'if .warp then "WARP" else "直出" end' <<<"$node_json")
     port=$(jq -r '.port' <<<"$node_json")
     uri=$(render_node_uri "$key" "$node_json")
-    gum style --foreground 212 --bold "$(node_type_title "$key")  [端口: ${port} | 出站: ${egress}]"
+    gum style --foreground 212 --bold "${title}  [端口: ${port} | 出站: ${egress}]"
     printf '%s\n\n' "$uri"
-  done <<<"$keys"
+  done <<<"$rows"
 }
 
 node_proto() {
@@ -2109,17 +2113,105 @@ update_rainbow() {
   exec "$RAINBOW_BIN"
 }
 
-show_status_bar() {
-  local xray_st="未装" sb_st="未装" acme_st="未配置" count
-  [[ -x "$XRAY_BIN" ]] && xray_st="已装"
-  [[ -x "$SING_BOX_BIN" ]] && sb_st="已装"
-  has_valid_acme && acme_st="$(acme_domain)"
-  count=$(nodes_read | jq 'length')
+core_status_segment() {
+  local name=$1 bin=$2 svc=$3
+  if [[ ! -x "$bin" ]]; then
+    printf '\033[2m○ %s 未装\033[0m' "$name"
+  elif command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$svc" 2>/dev/null; then
+    printf '\033[38;5;42m●\033[0m %s \033[38;5;42m运行中\033[0m' "$name"
+  else
+    printf '\033[38;5;214m●\033[0m %s \033[38;5;214m已停止\033[0m' "$name"
+  fi
+}
 
-  gum style --border rounded --border-foreground 240 --padding "0 1" --margin "0 0 1 0" \
-    "Xray: ${xray_st}  |  sing-box: ${sb_st}  |  节点数: ${count}  |  ACME: ${acme_st}
-公网 IPv4: ${PUBLIC_IPV4:-未探测到}
-公网 IPv6: ${PUBLIC_IPV6:-未探测到}"
+nodes_summary_segment() {
+  local nodes_json=$1 count keys key tag tags="" shown=0 omitted=0
+  count=$(jq 'length' <<<"$nodes_json")
+  if [[ "$count" -eq 0 ]]; then
+    printf '\033[2m0 个\033[0m'
+    return 0
+  fi
+
+  keys=$(jq -r 'keys[]' <<<"$nodes_json")
+  while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    tag=$(node_short_tag "$key")
+    local candidate="${tags:+${tags} · }${tag}"
+    if (( shown >= 4 || (shown > 0 && ${#candidate} > 32) )); then
+      omitted=1
+      break
+    fi
+    tags=$candidate
+    (( shown += 1 ))
+  done <<<"$keys"
+
+  (( omitted )) && tags+=" 等"
+  printf '%s 个 \033[2m(%s)\033[0m' "$count" "$tags"
+}
+
+acme_status_segment() {
+  if ! has_valid_acme; then
+    printf '\033[2m○ 未配置\033[0m'
+    return 0
+  fi
+  local domain
+  domain=$(acme_domain)
+  if openssl x509 -in "$ACME_CERT" -noout -checkend 1296000 >/dev/null 2>&1; then
+    printf '\033[38;5;42m●\033[0m %s' "$domain"
+  else
+    printf '\033[38;5;214m●\033[0m %s \033[38;5;214m(即将到期)\033[0m' "$domain"
+  fi
+}
+
+status_bar_width() {
+  sed $'s/\033\\[[0-9;]*m//g' | jq -Rs '
+    split("\n") | map(
+      explode | map(
+        if . < 128 or . == 183 or . == 9472 or . == 9675 or . == 9679 then 1
+        else 2 end
+      ) | add // 0
+    ) | max // 44 | if . < 44 then 44 else . end
+  '
+}
+
+show_status_bar() {
+  local nodes_json xray_seg sb_seg nodes_seg acme_seg v4_seg v6_seg
+  nodes_json=$(nodes_read)
+  xray_seg=$(core_status_segment "Xray" "$XRAY_BIN" "$XRAY_SERVICE")
+  sb_seg=$(core_status_segment "sing-box" "$SING_BOX_BIN" "$SING_BOX_SERVICE")
+  nodes_seg=$(nodes_summary_segment "$nodes_json")
+  acme_seg=$(acme_status_segment)
+
+  if [[ -n "$PUBLIC_IPV4" ]]; then
+    v4_seg=$PUBLIC_IPV4
+  else
+    v4_seg=$'\033[2m未探测到\033[0m'
+  fi
+  if [[ -n "$PUBLIC_IPV6" ]]; then
+    v6_seg=$PUBLIC_IPV6
+  else
+    v6_seg=$'\033[2m未探测到\033[0m'
+  fi
+
+  local line_core line_nodes line_acme line_v4 line_v6 width divider=""
+  line_core=$(printf '\033[2m核心\033[0m   %s   %s' "$xray_seg" "$sb_seg")
+  line_nodes=$(printf '\033[2m节点\033[0m   %s' "$nodes_seg")
+  line_acme=$(printf '\033[2m证书\033[0m   %s' "$acme_seg")
+  line_v4=$(printf '\033[2mIPv4\033[0m   %s' "$v4_seg")
+  line_v6=$(printf '\033[2mIPv6\033[0m   %s' "$v6_seg")
+
+  width=$(printf '%s\n%s\n%s\n%s\n%s\n' \
+    "$line_core" "$line_nodes" "$line_acme" "$line_v4" "$line_v6" | status_bar_width)
+  local i
+  for (( i = 0; i < width; i++ )); do
+    divider+="─"
+  done
+
+  local content
+  content=$(printf '%s\n%s\n%s\n\033[2m%s\033[0m\n%s\n%s' \
+    "$line_core" "$line_nodes" "$line_acme" "$divider" "$line_v4" "$line_v6")
+
+  gum style --border rounded --border-foreground 240 --padding "0 1" --margin "0 0 1 0" "$content"
 }
 
 main_menu() {

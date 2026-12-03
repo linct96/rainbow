@@ -120,6 +120,18 @@ assert_eq "$ACME_CERT" \
 assert_eq "$SELF_CERT" \
   "$(jq -r '.inbounds[] | select(.tag=="rainbow-tuic") | .tls.certificate_path' <<<"$sb_cfg")" "sing-box 自签证书路径"
 
+# 「所有节点」按显示标题排序，不按内部键名排序
+node_titles=$(
+  ui_title() { :; }
+  gum() { printf '%s\n' "${!#}"; }
+  show_all_nodes | awk -F '  \\[端口: ' 'NF > 1 { print $1 }'
+)
+expected_titles=$(printf '%s\n' \
+  'AnyTLS' 'Hysteria2' 'TUIC' \
+  'VLESS REALITY TCP' 'VLESS REALITY XHTTP' \
+  'VLESS WS CF-CDN' 'VLESS WS 临时隧道' 'VLESS WS 固定隧道' 'VLESS XHTTP H3')
+assert_eq "$expected_titles" "$node_titles" "所有节点应按显示标题排序"
+
 # 验证分享链接渲染
 uri_xhttp=$(render_node_uri xhttp "$(nodes_read | jq -c '.xhttp')")
 [[ "$uri_xhttp" == vless://22222222-2222-2222-2222-222222222222@\[2001:db8::1\]:20002*security=reality*WARP ]] \
@@ -607,8 +619,12 @@ printf 'allbad\n' > "$MOCK_STATE/curl_mode"
 probe_public_addresses
 assert_eq "" "$PUBLIC_IPV4" "IPv4 探测失败时不得保留旧结果"
 assert_eq "" "$PUBLIC_IPV6" "IPv6 探测失败时不得保留旧结果"
-missing_out=$(gum() { printf '%s\n' "${!#}"; }; show_status_bar)
-[[ "$missing_out" == *"公网 IPv4: 未探测到"* && "$missing_out" == *"公网 IPv6: 未探测到"* ]] \
+strip_ansi_out() {
+  sed $'s/\033\\[[0-9;]*m//g'
+}
+
+missing_out=$(gum() { printf '%s\n' "${!#}"; }; show_status_bar | strip_ansi_out)
+[[ "$missing_out" == *"IPv4   未探测到"* && "$missing_out" == *"IPv6   未探测到"* ]] \
   || { echo "主菜单应标注未探测到的地址: $missing_out" >&2; exit 1; }
 
 # 启动时探测一次，首次引导和主菜单重复绘制都使用同一份结果
@@ -634,8 +650,9 @@ menu_out=$(
   }
   main_menu </dev/null
 )
-[[ "$menu_out" == *"公网 IPv4: 198.51.100.10"* && "$menu_out" == *"公网 IPv6: 2001:db8::10"* ]] \
-  || { echo "主菜单应展示探测到的两种地址: $menu_out" >&2; exit 1; }
+menu_out_plain=$(printf '%s\n' "$menu_out" | strip_ansi_out)
+[[ "$menu_out_plain" == *"IPv4   198.51.100.10"* && "$menu_out_plain" == *"IPv6   2001:db8::10"* ]] \
+  || { echo "主菜单应展示探测到的两种地址: $menu_out_plain" >&2; exit 1; }
 [[ "$menu_out" == *"onboarding: 198.51.100.10 2001:db8::10"* ]] \
   || { echo "首次引导应复用启动时的地址: $menu_out" >&2; exit 1; }
 assert_eq "2" "$(awk 'END {print NR}' "$MOCK_STATE/curl_calls")" "多次展示菜单不应重复探测"
@@ -719,5 +736,52 @@ assert_eq "2001:db8::1" "$(nodes_read | jq -r '.ws.preferred_address')" "优选�
 assert_eq "2001:db8::1" "$(nodes_read | jq -r '.ws.address')" "优选域名/IP 更新后应同步写入 address"
 [[ ! -s "$MOCK_STATE/curl_calls" ]] \
   || { echo "搭建与编辑不应重新探测公网地址" >&2; exit 1; }
+
+# 4.14 主面板状态卡片：内核三态、节点摘要（含超限截断）、证书状态与自适应分隔线
+cat > "$BIN_DIR/systemctl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "is-active" ]]; then
+  svc=${!#}
+  [[ "$svc" == "rainbow-xray" ]]
+  exit $?
+fi
+exit 0
+EOF
+chmod +x "$BIN_DIR/systemctl"
+
+# 4.14a Xray 运行中 + sing-box 已停止 + 3 节点 + ACME 有效证书 + 长 IPv6
+nodes_write '{"tcp":{"core":"xray","type":"tcp","port":20001},"xhttp":{"core":"xray","type":"xhttp","port":20002},"ws":{"core":"xray","type":"ws","port":20004}}'
+PUBLIC_IPV4="198.51.100.10"
+PUBLIC_IPV6="2001:0db8:85a3:0000:0000:8a2e:0370:7334"
+status_card=$(gum() { printf '%s\n' "${!#}"; }; show_status_bar | strip_ansi_out)
+[[ "$status_card" == *"核心   ● Xray 运行中   ● sing-box 已停止"* ]] \
+  || { echo "主面板应区分运行中与已停止内核: $status_card" >&2; exit 1; }
+[[ "$status_card" == *"节点   3 个 (TCP · WS · XHTTP)"* ]] \
+  || { echo "主面板应列出已搭节点协议摘要: $status_card" >&2; exit 1; }
+[[ "$status_card" == *"证书   ● example.com"* ]] \
+  || { echo "主面板应展示有效 ACME 域名: $status_card" >&2; exit 1; }
+divider_line=$(grep '^─' <<<"$status_card")
+assert_eq "46" "$(printf '%s' "$divider_line" | status_bar_width)" "分隔线应自适应长 IPv6 行宽 (46 列)"
+
+# 4.14b 超过 4 个节点时自动省略尾部协议并标注「等」
+nodes_write '{"tcp":{},"xhttp":{},"xhttp-h3":{},"ws":{},"tuic":{},"hysteria2":{}}'
+PUBLIC_IPV6=""
+status_many=$(gum() { printf '%s\n' "${!#}"; }; show_status_bar | strip_ansi_out)
+[[ "$status_many" == *"节点   6 个 (HY2 · TCP · TUIC · WS 等)"* ]] \
+  || { echo "主面板节点超过 4 个时应自动截断并标注等: $status_many" >&2; exit 1; }
+divider_min=$(grep '^─' <<<"$status_many")
+assert_eq "44" "$(printf '%s' "$divider_min" | status_bar_width)" "内容较窄时分隔线应保持最小宽度 44 列"
+
+# 4.14c 0 节点 + 未装内核 + 未配置证书
+nodes_write '{}'
+rm -f "$XRAY_BIN" "$SING_BOX_BIN" "$ACME_CERT" "$ACME_KEY" "$TLS_DOMAIN_FILE"
+status_empty=$(gum() { printf '%s\n' "${!#}"; }; show_status_bar | strip_ansi_out)
+[[ "$status_empty" == *"核心   ○ Xray 未装   ○ sing-box 未装"* ]] \
+  || { echo "未装内核应显示 ○ 未装: $status_empty" >&2; exit 1; }
+[[ "$status_empty" == *"节点   0 个"* && "$status_empty" != *"节点   0 个 ("* ]] \
+  || { echo "0 节点不应出现空括号: $status_empty" >&2; exit 1; }
+[[ "$status_empty" == *"证书   ○ 未配置"* ]] \
+  || { echo "未配置 ACME 应显示 ○ 未配置: $status_empty" >&2; exit 1; }
 
 echo "==> 全部检查通过！"
