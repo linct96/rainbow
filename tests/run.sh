@@ -50,7 +50,7 @@ pop_answer() {
 CONFIRM_WARP=0
 gum() {
   case "$1" in
-    choose) pop_answer choose | tr ';' '\n' ;;
+    choose) printf '%s\n' "$@" >> "$tmp/menu-options"; pop_answer choose | tr ';' '\n' ;;
     input)
       printf 'input\n' >> "$tmp/prompt-order"
       local answer
@@ -180,7 +180,7 @@ expect_link "$tmp/links" '^vless://[^@]+@jp-tunnel\.example\.com:443\?.*#jp-TUNN
 expect_link "$tmp/links" '^vless://[^@]+@fresh\.trycloudflare\.com:443\?.*#jp-TUNNEL$'
 
 printf '==> 编辑 WS 并保存（验证回源与优选提示）\n'
-printf '%s\n' 'ws' '客户端 CF 端口' '2053' '监听端口' '优选域名/IP' '保存并应用' > "$tmp/choose"
+printf '%s\n' 'ws' '服务端口' '2053' '监听端口' '服务域名' '保存并应用' > "$tmp/choose"
 printf '%s\n' ' 55001 ' ' 2001:db8::1 ' > "$tmp/input"
 manage_edit_node </dev/null > "$tmp/edited"
 assert_eq '[55001,2053,443,false]' "$(nodes_read | jq -c '.ws | [.port, .client_port, .preferred_port, has("address")]')" "WS 优选端口默认 443，不复用客户端 CF 端口"
@@ -190,7 +190,7 @@ expect_link "$tmp/edited" 'Origin Rule.*jp-ws\.example\.com.*55001'
 
 printf '==> 同时编辑 WS 默认 CF 端口和优选设置不重启内核\n'
 before_restarts=$(<"$tmp/restarts")
-printf '%s\n' 'ws' '客户端 CF 端口' '8443' '优选域名/IP' '优选地址端口' '保存并应用' > "$tmp/choose"
+printf '%s\n' 'ws' '业务域名端口' '8443' '服务域名' '服务端口' '保存并应用' > "$tmp/choose"
 printf '%s\n' 'cf.only.example' '2087' > "$tmp/input"
 manage_edit_node </dev/null > "$tmp/edited_ws_pref"
 expect_link "$tmp/edited_ws_pref" '^vless://[^@]+@cf\.only\.example:2087\?'
@@ -206,30 +206,44 @@ manage_edit_node </dev/null > "$tmp/edited_ws_path"
 assert_eq '/newpath' "$(nodes_read | jq -r '.ws.path')" "WebSocket 路径去除首尾空白"
 expect_absent "$tmp/edited_ws_path" 'Origin Rule|DNS|优选地址'
 
-printf '==> 编辑 XHTTP H2 开启 Cloudflare CDN、修改域名与切回直连\n'
-printf '%s\n' 'xhttp-h2' 'Cloudflare CDN' '保存并应用' > "$tmp/choose"
-manage_edit_node </dev/null > "$tmp/h2_initial_direct"
-expect_link "$tmp/h2_initial_direct" '^vless://[^@]+@198\.51\.100\.10:[0-9]+\?[^#]*sni=jp-xhttp\.example\.com&alpn=h2&type=xhttp'
-printf '%s\n' 'xhttp-h2' 'Cloudflare CDN' '客户端 CF 端口' '2083' '监听端口' '优选域名/IP' '保存并应用' > "$tmp/choose"
+printf '==> 编辑 XHTTP H2 的 CDN 参数与服务域名\n'
+: > "$tmp/menu-options"
+printf '%s\n' 'xhttp-h2' '服务端口' '2083' '监听端口' '服务域名' '保存并应用' > "$tmp/choose"
 printf '%s\n' '55002' 'cf.best.com' > "$tmp/input"
 manage_edit_node </dev/null > "$tmp/edited_h2_cf"
-assert_eq '[true,55002,2083,false]' "$(nodes_read | jq -c '.["xhttp-h2"] | [.cf_cdn, .port, .client_port, has("address")]')" "XHTTP H2 启用 CF CDN"
+assert_eq '[true,55002,2083,false]' "$(nodes_read | jq -c '.["xhttp-h2"] | [.cf_cdn, .port, .client_port, has("address")]')" "编辑后保留 XHTTP H2 CDN 模式"
 expect_link "$tmp/edited_h2_cf" '^vless://[^@]+@cf\.best\.com:443\?[^#]*sni=jp-xhttp\.example\.com[^#]*alpn=h2&type=xhttp&host=jp-xhttp\.example\.com'
-expect_link "$tmp/edited_h2_cf" 'DNS 解析：jp-xhttp\.example\.com -> 198\.51\.100\.10.*HTTP/2 to Origin'
 expect_link "$tmp/edited_h2_cf" 'Origin Rule.*jp-xhttp\.example\.com.*55002'
 
+before_restarts=$(<"$tmp/restarts")
 printf '%s\n' 'xhttp-h2' '服务域名' '保存并应用' > "$tmp/choose"
-printf '%s\n' 'h2-new.example.com' > "$tmp/input"
-manage_edit_node </dev/null > "$tmp/edited_h2_sni"
-expect_link "$tmp/edited_h2_sni" 'DNS 解析：.*h2-new\.example\.com.*198\.51\.100\.10'
-expect_link "$tmp/edited_h2_sni" 'Origin Rule.*h2-new\.example\.com.*55002'
+printf '%s\n' '2001:db8::a' > "$tmp/input"
+manage_edit_node </dev/null > "$tmp/edited_h2_address"
+assert_eq '["2001:db8::a","jp-xhttp.example.com"]' "$(nodes_read | jq -c '.["xhttp-h2"] | [.preferred_address, .sni]')" "编辑服务域名不改 SNI"
+expect_link "$tmp/edited_h2_address" '^vless://[^@]+@\[2001:db8::a\]:443\?[^#]*sni=jp-xhttp\.example\.com[^#]*host=jp-xhttp\.example\.com'
+assert_eq "$before_restarts" "$(<"$tmp/restarts")" "仅修改 H2 服务域名不重启"
+printf '%s\n' 'xhttp-h2' '服务域名' '保存并应用' > "$tmp/choose"
+printf '%s\n' '' > "$tmp/input"
+manage_edit_node </dev/null > "$tmp/cleared_h2_address"
+expect_link "$tmp/cleared_h2_address" '^vless://[^@]+@jp-xhttp\.example\.com:2083\?[^#]*host=jp-xhttp\.example\.com'
+expect_link "$tmp/menu-options" '^服务域名 +: jp-xhttp\.example\.com$'
 
-printf '%s\n' 'xhttp-h2' 'Cloudflare CDN' '保存并应用' > "$tmp/choose"
+expect_absent "$tmp/menu-options" '^Cloudflare CDN +:'
+expect_link "$tmp/menu-options" '^服务端口 +:'
+assert_eq '服务端口' "$(awk '/^服务域名 +:/ {getline; print $1; exit}' "$tmp/menu-options")" "服务端口紧跟服务域名"
+expect_absent "$tmp/menu-options" '^客户端 CF 端口 +:|默认域名|优选域名|业务域名|TLS 域名'
+
+printf '==> 已有直连 H2 保持直连且不显示 CDN 开关\n'
+legacy_nodes=$(nodes_read | jq -c '.["xhttp-h2"] |= (.cf_cdn = false | .address = "198.51.100.10" | del(.preferred_address, .preferred_port))')
+nodes_write "$legacy_nodes"
+: > "$tmp/menu-options"
+printf '%s\n' 'xhttp-h2' 'XHTTP 路径' '保存并应用' > "$tmp/choose"
+printf '%s\n' '/legacy' > "$tmp/input"
 manage_edit_node </dev/null > "$tmp/edited_h2_direct"
-assert_eq '[false,"198.51.100.10",55002]' "$(nodes_read | jq -c '.["xhttp-h2"] | [.cf_cdn, .address, .port]')" "XHTTP H2 切回直连恢复地址"
-expect_link "$tmp/edited_h2_direct" '^vless://[^@]+@198\.51\.100\.10:55002\?[^#]*sni=h2-new\.example\.com&alpn=h2&type=xhttp&path='
-expect_link "$tmp/edited_h2_direct" '1\. 已切回直连：客户端直连 198\.51\.100\.10:55002，请放行 TCP 55002'
-expect_absent "$tmp/edited_h2_direct" 'Origin Rule'
+assert_eq '[false,"198.51.100.10",55002,"/legacy"]' "$(nodes_read | jq -c '.["xhttp-h2"] | [.cf_cdn, .address, .port, .path]')" "保持已有直连 H2 模式"
+expect_link "$tmp/edited_h2_direct" '^vless://[^@]+@198\.51\.100\.10:55002\?[^#]*sni=jp-xhttp\.example\.com&alpn=h2&type=xhttp&path='
+assert_eq 1 "$(grep -c '^vless://' "$tmp/edited_h2_direct")" "已有直连 H2 仅导出一条链接"
+expect_absent "$tmp/menu-options" '^Cloudflare CDN +:|^(客户端 CF 端口|服务端口) +:'
 
 printf '==> 直接以 Cloudflare CDN 模式搭建 XHTTP H2\n'
 printf '%s\n' 'xhttp-h2' > "$tmp/choose"
@@ -251,7 +265,7 @@ expect_absent "$tmp/no_ip_h2" 'H2-DIRECT'
 assert_eq 2 "$(grep -c '^vless://' "$tmp/no_ip_h2")" "无公网 IP 时保留两条 CDN 链接"
 
 before_restarts=$(<"$tmp/restarts")
-printf '%s\n' 'xhttp-h2' '优选地址端口' '保存并应用' > "$tmp/choose"
+printf '%s\n' 'xhttp-h2' '服务端口' '保存并应用' > "$tmp/choose"
 printf '%s\n' '' > "$tmp/input"
 manage_edit_node </dev/null > "$tmp/edited_h2_pref"
 expect_link "$tmp/edited_h2_pref" '^vless://[^@]+@cf\.example\.org:443\?'
@@ -290,18 +304,18 @@ expect_link "$tmp/deployed_enc" '^vless://[^@]+@named\.edge\.example:443\?[^#]*s
 printf '==> 编辑两种隧道的优选端口，清空优选后走隧道域名 443\n'
 before_restarts=$(<"$tmp/restarts")
 before_tunnel_ports=$(nodes_read | jq -c '[.["tunnel-quick"].port, .["tunnel-named"].port]')
-printf '%s\n' 'tunnel-quick' '优选地址端口' '保存并应用' > "$tmp/choose"
+printf '%s\n' 'tunnel-quick' '服务端口' '保存并应用' > "$tmp/choose"
 printf '%s\n' '9443' > "$tmp/input"
 manage_edit_node </dev/null > "$tmp/edited_quick_pref"
 expect_link "$tmp/edited_quick_pref" '^vless://[^@]+@\[2001:db8::2\]:9443\?[^#]*sni=fresh\.trycloudflare\.com[^#]*host=fresh\.trycloudflare\.com'
 
-printf '%s\n' 'tunnel-named' '优选地址端口' '保存并应用' > "$tmp/choose"
+printf '%s\n' 'tunnel-named' '服务端口' '保存并应用' > "$tmp/choose"
 printf '%s\n' '10443' > "$tmp/input"
 manage_edit_node </dev/null > "$tmp/edited_named_pref"
 expect_link "$tmp/edited_named_pref" '^vless://[^@]+@named\.edge\.example:10443\?[^#]*sni=jp-tunnel\.example\.com'
 expect_absent "$tmp/edited_named_pref" '隧道路由：'
 
-printf '%s\n' 'tunnel-named' '优选域名/IP' '保存并应用' > "$tmp/choose"
+printf '%s\n' 'tunnel-named' '服务域名' '保存并应用' > "$tmp/choose"
 printf '%s\n' '' > "$tmp/input"
 manage_edit_node </dev/null > "$tmp/cleared_named_pref"
 expect_link "$tmp/cleared_named_pref" '^vless://[^@]+@jp-tunnel\.example\.com:443\?'
