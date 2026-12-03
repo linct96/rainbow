@@ -23,12 +23,12 @@ rb
 ### Xray
 - **VLESS + REALITY + TCP**
 - **VLESS + REALITY + XHTTP**
-- **VLESS + XHTTP + TLS H2**（仅 TCP 直连，需先配置 ACME 证书并放行 TCP 端口）
+- **VLESS + XHTTP + TLS H2**（支持直连或 Cloudflare CDN + 回源规则 + 优选，需先配置 ACME 证书并放行 TCP 端口）
 - **VLESS + XHTTP + H3**（直连 QUIC，需先配置 ACME 证书并放行 UDP 端口）
 - **VLESS + TLS + WebSocket + Cloudflare CDN**（需先配置 ACME 证书，可选启用 VLESS ENC）
 - **VLESS + WebSocket + Cloudflare Tunnel**（支持 Quick 临时隧道与 Named 固定隧道，可选启用 VLESS ENC）
 
-> 有有效 ACME 证书时，WS CDN 默认 SNI 为 `<节点前缀>-ws.<证书根域名>`，新建 XHTTP H2/H3 分别为 `<节点前缀>-h2.<证书根域名>` 和 `<节点前缀>-h3.<证书根域名>`，固定隧道预填 `<节点前缀>-tunnel.<证书根域名>`。节点前缀与分享链接一致，未自定义时使用服务器短主机名；XHTTP H2/H3 仍默认直连 IP。
+> 有有效 ACME 证书时，WS CDN 默认 SNI 为 `<节点前缀>-ws.<证书根域名>`，新建 XHTTP H2/H3 分别为 `<节点前缀>-h2.<证书根域名>` 和 `<节点前缀>-h3.<证书根域名>`，固定隧道预填 `<节点前缀>-tunnel.<证书根域名>`。节点前缀与分享链接一致，未自定义时使用服务器短主机名；XHTTP H2 默认直连 IP，也支持在搭建或编辑时切换为 Cloudflare CDN（开启小黄云、Origin Rule 回源与优选域名/IP）。
 
 ### sing-box
 - **TUIC**
@@ -43,10 +43,12 @@ rb
 - **统一搭建入口**：主菜单合并为单一「搭建节点」多选清单，不区分 Xray / sing-box 内核，自动标注已搭建协议并在覆盖前确认。
 - **公网地址面板**：每次启动查询并显示公网 IPv4 / IPv6，搭建直连节点复用本次结果。默认用 IPv4，未探测到时可手填（若有 IPv6 则作为建议值）。探测结果是出口地址，不代表入站端口可达。
 - **按需安装**：仅在搭建对应协议或开启 WARP / ACME / Tunnel 时才下载安装 `xray`、`sing-box`、`wgcf`、`lego`、`cloudflared`。
-- **单数据源驱动**：所有节点状态保存在 `/root/rainbow/nodes.json`，增删节点或切换 WARP 时自动重新渲染配置、校验并重启服务。
+- **单数据源驱动**：节点状态保存在 `/root/rainbow/nodes.json`，增删节点或切换 WARP 时自动重新渲染配置、校验并重启服务。WS CDN、开启 Cloudflare CDN 的 XHTTP H2 以及两种 Tunnel 的分享链接优先使用优选域名/IP，留空时使用当前 SNI；搭建与编辑保存后自动生成对应的 Cloudflare DNS / Origin Rule / 优选操作清单。
 - **属性面板微调节点**：支持按字段查看并微调已有节点的端口、连接地址、伪装/服务域名、优选域名、路径、VLESS ENC、WARP 出站与重置凭据，点击「保存并应用」一次性生效。
 - **ACME 自动续期**：通过 `lego` + Cloudflare DNS-01 申请根域名与泛域名证书（`example.com` + `*.example.com`），并注册 `rainbow-acme.timer` 每日检查续期。
 - **独立目录与服务**：全部文件位于 `/root/rainbow/`，systemd 服务名为 `rainbow-xray`、`rainbow-sing-box`、`rainbow-cloudflared-quick`、`rainbow-cloudflared-named`、`rainbow-acme.timer`，支持主菜单一键彻底卸载。
+
+> 旧版 `nodes.json` 不做迁移；请通过「搭建节点」重建旧节点，不要直接导入旧文件。
 
 ## 本地测试
 
@@ -54,4 +56,4 @@ rb
 bash tests/run.sh
 ```
 
-依次执行 `bash -n` 语法检查、`shellcheck` 静态检查，以及基于 `nodes.json` 的配置与分享链接生成单元测试。
+检查 Bash 语法（有 `shellcheck` 时也做静态检查），再离线验证首次引导、批量搭建、查看链接、编辑保存和卸载节点。内核与外部服务用模拟替代。
