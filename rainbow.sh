@@ -903,7 +903,7 @@ nodes_delete() {
 
 node_type_title() {
   case "$1" in
-    tcp)          printf 'VLESS TCP REALITY' ;;
+    raw)          printf 'VLESS RAW REALITY' ;;
     xhttp)        printf 'VLESS XHTTP REALITY' ;;
     xhttp-h2)     printf 'VLESS XHTTP H2' ;;
     xhttp-h3)     printf 'VLESS XHTTP H3' ;;
@@ -919,7 +919,7 @@ node_type_title() {
 
 node_short_tag() {
   case "$1" in
-    tcp)          printf 'TCP' ;;
+    raw)          printf 'TCP' ;;
     xhttp)        printf 'XHTTP' ;;
     xhttp-h2)     printf 'H2' ;;
     xhttp-h3)     printf 'H3' ;;
@@ -969,10 +969,10 @@ render_xray_config() {
     def make_inbound($k; $n):
       ($n.type) as $t |
       ($t == "xhttp-h2" or $t == "xhttp-h3") as $xhttp_tls |
-      (if $t == "tcp" then "tcp"
+      (if $t == "raw" then "raw"
        elif ($t == "xhttp" or $xhttp_tls) then "xhttp"
        else "ws" end) as $net |
-      (if ($t == "tcp" or $t == "xhttp") then "reality"
+      (if ($t == "raw" or $t == "xhttp") then "reality"
        elif ($xhttp_tls or $t == "ws") then "tls"
        else "none" end) as $sec |
       (if ($t == "tunnel-quick" or $t == "tunnel-named") then "127.0.0.1" else "::" end) as $listen |
@@ -982,7 +982,7 @@ render_xray_config() {
         port: $n.port,
         protocol: "vless",
         settings: {
-          clients: [{id: $n.uuid, flow: (if $t == "tcp" then "xtls-rprx-vision" else "" end)}],
+          clients: [{id: $n.uuid, flow: (if $t == "raw" then "xtls-rprx-vision" else "" end)}],
           decryption: $n.decryption
         },
         streamSettings: (
@@ -1112,7 +1112,7 @@ render_node_uri() {
         if .preferred_address != "" then .preferred_address else .sni end
       else .address end) | fmt_host) as $host |
     ($share_label + (if .warp then "-WARP" else "" end) | @uri) as $tag |
-    if .type == "tcp" then
+    if .type == "raw" then
       "vless://\(.uuid)@\($host):\(.port)?encryption=none&flow=xtls-rprx-vision&security=reality&sni=\(.sni)&fp=chrome&pbk=\(.public_key)&sid=\(.short_id)&type=tcp&headerType=none#\($tag)"
     elif .type == "xhttp" then
       "vless://\(.uuid)@\($host):\(.port)?encryption=none&security=reality&sni=\(.sni)&fp=chrome&pbk=\(.public_key)&sid=\(.short_id)&type=xhttp&path=\(.path | @uri)&mode=auto#\($tag)"
@@ -1781,7 +1781,7 @@ manage_edit_node() {
 
     local -a items=()
     case "$type" in
-      tcp)
+      raw)
         items=(
           "监听端口         : ${port}"
           "连接地址         : ${address}"
@@ -1982,7 +1982,7 @@ manage_edit_node() {
           local new_uuid
           new_uuid=$("$XRAY_BIN" uuid)
           draft_json=$(jq -c --arg u "$new_uuid" '.uuid = $u' <<<"$draft_json")
-          if [[ "$type" == "tcp" || "$type" == "xhttp" ]]; then
+          if [[ "$type" == "raw" || "$type" == "xhttp" ]]; then
             local keys priv_n pub_n sid_n
             keys=$("$XRAY_BIN" x25519)
             priv_n=$(awk -F ': *' 'tolower($1) ~ /^private/ {print $2; exit}' <<<"$keys")
@@ -2146,7 +2146,7 @@ deploy_protocol_options() {
     printf '%s\n' "$line"
   done < <(
     printf '%s\n' \
-      "tcp           |  $(node_type_title tcp)（推荐直连，免域名）" \
+      "raw           |  $(node_type_title raw)（推荐直连，免域名）" \
       "xhttp         |  $(node_type_title xhttp)（推荐直连，免域名）" \
       "hysteria2     |  Hysteria2（高速 UDP，抗弱网）" \
       "tuic          |  TUIC（QUIC 高速直连）" \
@@ -2218,7 +2218,7 @@ deploy_nodes_interactive() {
 
   for t in "${selected_types[@]}"; do
     case "$t" in
-      tcp|xhttp|xhttp-h2|xhttp-h3|ws|tunnel-quick|tunnel-named) need_xray=1 ;;
+      raw|xhttp|xhttp-h2|xhttp-h3|ws|tunnel-quick|tunnel-named) need_xray=1 ;;
       tuic|anytls|hysteria2) need_sb=1 ;;
     esac
   done
@@ -2232,7 +2232,7 @@ deploy_nodes_interactive() {
 
   for t in "${selected_types[@]}"; do
     case "$t" in
-      tcp|xhttp|xhttp-h3|tuic|anytls|hysteria2)
+      raw|xhttp|xhttp-h3|tuic|anytls|hysteria2)
         if [[ -z "$public_ip" ]]; then
           public_ip=$(prompt_address "$PUBLIC_IPV6") || return 0
         fi
@@ -2241,7 +2241,7 @@ deploy_nodes_interactive() {
   done
 
   for t in "${selected_types[@]}"; do
-    if [[ "$t" == "tcp" || "$t" == "xhttp" ]]; then
+    if [[ "$t" == "raw" || "$t" == "xhttp" ]]; then
       reality_sni=$(detect_reality_sni)
       break
     fi
@@ -2256,7 +2256,7 @@ deploy_nodes_interactive() {
     local preferred="" tls_mode="" cert_sha256="" cf_cdn="false" node_json cert_domain
 
     case "$t" in
-      tcp|xhttp)
+      raw|xhttp)
         port=$(random_port "$draft_nodes")
         address=$public_ip
         sni=$reality_sni

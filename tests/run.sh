@@ -104,13 +104,13 @@ fi
 
 printf '==> 协议菜单按 key 排序\n'
 deploy_protocol_options > "$tmp/protocol-options"
-assert_eq $'anytls\nhysteria2\ntcp\ntuic\ntunnel-named\ntunnel-quick\nxhttp' \
+assert_eq $'anytls\nhysteria2\nraw\ntuic\ntunnel-named\ntunnel-quick\nxhttp' \
   "$(awk '{print $1}' "$tmp/protocol-options")" "无 ACME 证书时按 key 排序"
 expect_absent "$tmp/protocol-options" '\[已搭建\]'
 
 printf '==> 首次引导、批量搭建与分享\n'
 PUBLIC_IPV4='198.51.100.10'
-protocols='tcp;xhttp;xhttp-h2;xhttp-h3;ws;tunnel-quick;tunnel-named;tuic;anytls;hysteria2'
+protocols='raw;xhttp;xhttp-h2;xhttp-h3;ws;tunnel-quick;tunnel-named;tuic;anytls;hysteria2'
 printf '%s\n' "$protocols" > "$tmp/choose"
 printf '%s\n' ' jp ' ' jp-ws ' '  ' '' ' jp-tunnel.example.com ' ' test-token ' '' > "$tmp/input"
 onboarding_wizard </dev/null > "$tmp/deployed"
@@ -118,7 +118,7 @@ assert_eq jp "$(node_host_prefix)" "首次引导保存节点前缀"
 assert_eq 'test-token' "$(<"$CF_NAMED_TOKEN")" "固定隧道 Token 去除首尾空白"
 assert_eq '10' "$(nodes_read | jq length)" "部署十种当前协议"
 deploy_protocol_options > "$tmp/protocol-options"
-assert_eq $'anytls\nhysteria2\ntcp\ntuic\ntunnel-named\ntunnel-quick\nws\nxhttp\nxhttp-h2\nxhttp-h3' \
+assert_eq $'anytls\nhysteria2\nraw\ntuic\ntunnel-named\ntunnel-quick\nws\nxhttp\nxhttp-h2\nxhttp-h3' \
   "$(awk '{print $1}' "$tmp/protocol-options")" "有 ACME 证书时按 key 排序"
 assert_eq 10 "$(grep -Fc '|  [已搭建] ' "$tmp/protocol-options")" "已搭建标记位于协议名前"
 expect_link "$tmp/protocol-options" '^anytls +\|  \[已搭建\] AnyTLS（轻量化直连）$'

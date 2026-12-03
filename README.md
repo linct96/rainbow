@@ -21,7 +21,7 @@ rb
 ## 支持的协议
 
 ### Xray
-- **VLESS + REALITY + TCP**
+- **VLESS + REALITY + RAW**
 - **VLESS + REALITY + XHTTP**
 - **VLESS + XHTTP + TLS H2**（支持直连或 Cloudflare CDN + 回源规则 + 优选，需先配置 ACME 证书并放行 TCP 端口）
 - **VLESS + XHTTP + H3**（直连 QUIC，需先配置 ACME 证书并放行 UDP 端口）
@@ -48,7 +48,7 @@ rb
 - **ACME 自动续期**：通过 `lego` + Cloudflare DNS-01 申请根域名与泛域名证书（`example.com` + `*.example.com`），并注册 `rainbow-acme.timer` 每日检查续期。
 - **独立目录与服务**：全部文件位于 `/root/rainbow/`，systemd 服务名为 `rainbow-xray`、`rainbow-sing-box`、`rainbow-cloudflared-quick`、`rainbow-cloudflared-named`、`rainbow-acme.timer`，支持主菜单一键彻底卸载。
 
-> 旧版 `nodes.json` 不做迁移；请通过「搭建节点」重建旧节点，不要直接导入旧文件。
+> `nodes.json` 不会自动迁移。已有 `tcp` 节点时，请在运行新版前备份文件，把顶层键 `tcp` 和该条记录的 `"type": "tcp"` 都改为 `raw`，其他字段保持不变。不要直接导入其他旧格式文件。
 
 ## 本地测试
 
