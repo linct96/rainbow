@@ -1164,11 +1164,6 @@ render_node_links() {
   render_node_uri "$key" "$node_json" "CDN-H2"
   printf '  CDN-H3\n'
   render_node_uri "$key" "$node_json" "CDN-H3"
-  if is_ip_address "$origin"; then
-    printf '  IP-H2：需放行源站 TCP 端口。\n'
-  fi
-  printf '  CDN-H3：需客户端支持 XHTTP H3、Cloudflare 开启 HTTP/3、入口端口支持 QUIC。\n'
-
 }
 
 is_cf_cdn_node() {
