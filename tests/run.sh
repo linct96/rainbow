@@ -4,7 +4,8 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 
 echo "==> 1. 语法检查 (bash -n)"
-bash -n "$root/rainbow.sh" "$root/tests/run.sh"
+bash -n "$root/rainbow.sh"
+bash -n "$root/tests/run.sh"
 
 echo "==> 2. 静态检查 (shellcheck)"
 if command -v shellcheck >/dev/null 2>&1; then
@@ -29,6 +30,13 @@ assert_eq() {
     exit 1
   fi
 }
+
+default_host_prefix() { printf 'sg-oracle\n'; }
+
+assert_eq 'cdn' "$(node_host_prefix() { printf 'bad.host\n'; }; node_subdomain_label cdn example.com)" \
+  "不能用作一级子域名的节点前缀不应拼入域名"
+assert_eq 'tunnel' "$(node_host_prefix() { printf 'edge-\n'; }; node_subdomain_label tunnel example.com)" \
+  "节点前缀本身无效时，即使拼接后缀后合法也应回退"
 
 # 准备模拟 WARP 配置
 mkdir -p "$WARP_HOME"
@@ -59,6 +67,10 @@ nodes_write "$(jq -n --arg pin "$hy2_pin" '{
     core: "xray", type: "xhttp", port: 20002, address: "2001:db8::1", warp: true,
     uuid: "22222222-2222-2222-2222-222222222222", sni: "mirror.sg.gs", path: "/xhttp1",
     private_key: "priv2", public_key: "pub2", short_id: "deadbeef"
+  },
+  "xhttp-h2": {
+    core: "xray", type: "xhttp-h2", port: 20007, address: "1.2.3.4", warp: false,
+    uuid: "88888888-8888-8888-8888-888888888888", sni: "h2.example.com", path: "/h2path"
   },
   "xhttp-h3": {
     core: "xray", type: "xhttp-h3", port: 20003, address: "1.2.3.4", warp: false,
@@ -98,7 +110,8 @@ nodes_write "$(jq -n --arg pin "$hy2_pin" '{
 
 # 验证 Xray 配置渲染
 xray_cfg=$(render_xray_config)
-assert_eq "6" "$(jq '.inbounds | length' <<<"$xray_cfg")" "Xray 入站数量"
+assert_eq "7" "$(jq '.inbounds | length' <<<"$xray_cfg")" "Xray 入站数量"
+assert_eq "7" "$(jq '[.inbounds[].port] | unique | length' <<<"$xray_cfg")" "Xray 入站端口应互不冲突"
 assert_eq "2" "$(jq '.outbounds | length' <<<"$xray_cfg")" "Xray 含 WARP 出站数量"
 assert_eq '["rainbow-tunnel-quick","rainbow-xhttp"]' \
   "$(jq -c '.routing.rules[0].inboundTag | sort' <<<"$xray_cfg")" "Xray WARP 路由标签"
@@ -106,6 +119,10 @@ assert_eq "127.0.0.1" \
   "$(jq -r '.inbounds[] | select(.tag=="rainbow-tunnel-quick") | .listen' <<<"$xray_cfg")" "Tunnel 仅监听本机"
 assert_eq "::" \
   "$(jq -r '.inbounds[] | select(.tag=="rainbow-tcp") | .listen' <<<"$xray_cfg")" "直连双栈监听"
+assert_eq 'vless,xhttp,tls,h2,/h2path' \
+  "$(jq -r '.inbounds[] | select(.tag=="rainbow-xhttp-h2") | [.protocol, .streamSettings.network, .streamSettings.security, .streamSettings.tlsSettings.alpn[], .streamSettings.xhttpSettings.path] | join(",")' <<<"$xray_cfg")" "XHTTP H2 入站配置"
+assert_eq "$ACME_CERT" \
+  "$(jq -r '.inbounds[] | select(.tag=="rainbow-xhttp-h2") | .streamSettings.tlsSettings.certificates[0].certificateFile' <<<"$xray_cfg")" "XHTTP H2 ACME 证书路径"
 assert_eq "h3" \
   "$(jq -r '.inbounds[] | select(.tag=="rainbow-xhttp-h3") | .streamSettings.tlsSettings.alpn[0]' <<<"$xray_cfg")" "XHTTP H3 ALPN"
 
@@ -127,15 +144,19 @@ node_titles=$(
   show_all_nodes | awk -F '  \\[端口: ' 'NF > 1 { print $1 }'
 )
 expected_titles=$(printf '%s\n' \
-  'AnyTLS' 'Hysteria2' 'TUIC' \
-  'VLESS REALITY TCP' 'VLESS REALITY XHTTP' \
-  'VLESS WS CF-CDN' 'VLESS WS 临时隧道' 'VLESS WS 固定隧道' 'VLESS XHTTP H3')
+  'AnyTLS' 'Hysteria2' 'TUIC' 'VLESS TCP REALITY' \
+  'VLESS WS CF-CDN' 'VLESS WS 临时隧道' 'VLESS WS 固定隧道' \
+  'VLESS XHTTP H2' 'VLESS XHTTP H3' 'VLESS XHTTP REALITY')
 assert_eq "$expected_titles" "$node_titles" "所有节点应按显示标题排序"
 
 # 验证分享链接渲染
 uri_xhttp=$(render_node_uri xhttp "$(nodes_read | jq -c '.xhttp')")
 [[ "$uri_xhttp" == vless://22222222-2222-2222-2222-222222222222@\[2001:db8::1\]:20002*security=reality*WARP ]] \
   || { echo "XHTTP IPv6+WARP 链接格式异常: $uri_xhttp" >&2; exit 1; }
+
+uri_h2=$(render_node_uri xhttp-h2 "$(nodes_read | jq -c '.["xhttp-h2"]')")
+[[ "$uri_h2" == vless://88888888-8888-8888-8888-888888888888@1.2.3.4:20007\?encryption=none\&security=tls\&sni=h2.example.com\&alpn=h2\&type=xhttp\&path=%2Fh2path\&mode=auto#*-H2 ]] \
+  || { echo "XHTTP H2 IP 直连链接格式异常: $uri_h2" >&2; exit 1; }
 
 uri_h3=$(render_node_uri xhttp-h3 "$(nodes_read | jq -c '.["xhttp-h3"]')")
 [[ "$uri_h3" == vless://33333333-3333-3333-3333-333333333333@1.2.3.4:20003\?encryption=none\&security=tls\&sni=h3.example.com\&alpn=h3\&type=xhttp\&path=%2Fh3path\&mode=auto#* ]] \
@@ -192,12 +213,13 @@ if node_port_conflict tcp 45678; then
   echo "未使用端口不应判定为冲突" >&2; exit 1
 fi
 assert_eq "tcp" "$(node_proto ws)" "WS 协议传输层为 tcp"
+assert_eq "tcp" "$(node_proto xhttp-h2)" "XHTTP-H2 协议传输层为 tcp"
 assert_eq "udp" "$(node_proto xhttp-h3)" "XHTTP-H3 协议传输层为 udp"
 assert_eq "udp" "$(node_proto hysteria2)" "Hysteria2 协议传输层为 udp"
 
 # 验证依赖 ACME 证书的节点识别与域名覆盖检查（即便旧证书文件不存在也生效）
 acme_deps=$(acme_dependent_nodes | sort | paste -sd ',' -)
-assert_eq "anytls,ws,xhttp-h3" "$acme_deps" "识别依赖 ACME 证书的节点"
+assert_eq "anytls,ws,xhttp-h2,xhttp-h3" "$acme_deps" "识别依赖 ACME 证书的节点"
 acme_domain_covers_nodes "example.com" \
   || { echo "同根域名 example.com 应覆盖现有 ACME 节点" >&2; exit 1; }
 if acme_domain_covers_nodes "newdom.org"; then
@@ -211,7 +233,7 @@ assert_eq "0" "$(render_sing_box_config | jq '(.endpoints // []) | length')" "�
 
 # 验证搭建协议列表随 ACME 证书与已搭建状态动态展示
 opts_no_acme=$(deploy_protocol_options)
-[[ "$opts_no_acme" != *"xhttp-h3"* && "$opts_no_acme" != *"ws "* ]] \
+[[ "$opts_no_acme" != *"xhttp-h2"* && "$opts_no_acme" != *"xhttp-h3"* && "$opts_no_acme" != *"ws "* ]] \
   || { echo "无 ACME 证书时不应列出需证书协议" >&2; exit 1; }
 [[ $(grep '^tcp ' <<<"$opts_no_acme") == *"[已搭建]"* ]] \
   || { echo "已搭建的协议应标注 [已搭建]" >&2; exit 1; }
@@ -225,6 +247,8 @@ cp "$SELF_CERT" "$ACME_CERT"
 cp "$SELF_KEY" "$ACME_KEY"
 printf 'example.com\n' > "$TLS_DOMAIN_FILE"
 opts_with_acme=$(deploy_protocol_options)
+[[ $(grep '^xhttp-h2 ' <<<"$opts_with_acme") == *"VLESS XHTTP H2"*"[已搭建]"* ]] \
+  || { echo "有 ACME 证书时应列出 H2 及其部署状态" >&2; exit 1; }
 [[ "$opts_with_acme" == *"xhttp-h3 "* && "$opts_with_acme" == *"ws "* ]] \
   || { echo "有 ACME 证书时应列出 H3 与 WS CDN 协议" >&2; exit 1; }
 
@@ -465,7 +489,7 @@ PUBLIC_IPV6="2001:db8::1"
 h3_ip_out=$(deploy_nodes_interactive </dev/null 2>&1)
 PUBLIC_IPV6=""
 assert_eq "1.2.3.4" "$(nodes_read | jq -r '.["xhttp-h3"].address')" "XHTTP-H3 默认连接地址应为公网 IP"
-assert_eq "h3.example.com" "$(nodes_read | jq -r '.["xhttp-h3"].sni')" "XHTTP-H3 TLS SNI 应保持 ACME 子域名"
+assert_eq "sg-oracle-cdn.example.com" "$(nodes_read | jq -r '.["xhttp-h3"].sni')" "XHTTP-H3 TLS SNI 应使用节点前缀加 -cdn"
 [[ "$h3_ip_out" == *"已默认直连 IP（1.2.3.4），无需配置 DNS 解析"* ]] \
   || { echo "XHTTP-H3 使用 IP 时应提示直连无需 DNS 解析: $h3_ip_out" >&2; exit 1; }
 
@@ -486,7 +510,7 @@ chmod +x "$BIN_DIR/gum"
 h3_dom_out=$(deploy_nodes_interactive </dev/null 2>&1)
 PUBLIC_IPV4="1.2.3.4"
 assert_eq "edge.example.net" "$(nodes_read | jq -r '.["xhttp-h3"].address')" "手动填域名时 XHTTP-H3 连接地址应为该域名"
-assert_eq "h3.example.com" "$(nodes_read | jq -r '.["xhttp-h3"].sni')" "手动填域名时 XHTTP-H3 TLS SNI 仍应为 ACME 子域名"
+assert_eq "sg-oracle-cdn.example.com" "$(nodes_read | jq -r '.["xhttp-h3"].sni')" "手动填连接域名不应改动 XHTTP-H3 的 ACME SNI"
 [[ "$h3_dom_out" == *"请确认 edge.example.net 已解析到服务器 IP"* && "$h3_dom_out" != *"无需配置 DNS 解析"* ]] \
   || { echo "XHTTP-H3 手动填域名时应提醒确认 DNS 解析: $h3_dom_out" >&2; exit 1; }
 
@@ -515,7 +539,7 @@ chmod +x "$BIN_DIR/gum"
 printf '%s\n' \
   "xhttp-h3  |  VLESS XHTTP H3" \
   "连接地址         : 1.2.3.4" \
-  "TLS 域名         : h3.example.com" \
+  "TLS 域名         : sg-oracle-cdn.example.com" \
   "保存并应用" > "$MOCK_STATE/gum_choose_queue"
 printf '%s\n' \
   "edge.example.com" \
@@ -737,6 +761,22 @@ assert_eq "2001:db8::1" "$(nodes_read | jq -r '.ws.address')" "优选域名/IP �
 [[ ! -s "$MOCK_STATE/curl_calls" ]] \
   || { echo "搭建与编辑不应重新探测公网地址" >&2; exit 1; }
 
+# 4.13d WS CDN 和固定隧道预填节点专属子域名
+nodes_write '{}'
+: > "$MOCK_STATE/gum_inputs"
+printf '%s\n' 'ws | mock' > "$MOCK_STATE/gum_choose_queue"
+printf '%s\n' 'sg-oracle-ws' '' > "$MOCK_STATE/gum_input_queue"
+deploy_nodes_interactive </dev/null >/dev/null 2>&1
+printf '%s\n' 'tunnel-named | mock' > "$MOCK_STATE/gum_choose_queue"
+printf '%s\n' 'sg-oracle-tunnel.example.com' 'mock-token' '' > "$MOCK_STATE/gum_input_queue"
+deploy_nodes_interactive </dev/null >/dev/null 2>&1
+grep -Fq -- '--value sg-oracle-ws' "$MOCK_STATE/gum_inputs" \
+  || { echo "WS CDN 应预填节点前缀加 -ws" >&2; exit 1; }
+grep -Fq -- '--value sg-oracle-tunnel.example.com' "$MOCK_STATE/gum_inputs" \
+  || { echo "固定隧道应预填含节点前缀的完整域名" >&2; exit 1; }
+assert_eq 'sg-oracle-ws.example.com,sg-oracle-tunnel.example.com' \
+  "$(nodes_read | jq -r '[.ws.sni, .["tunnel-named"].sni] | join(",")')" "WS CDN 和固定隧道应保存各自的 SNI"
+
 # 4.14 主面板状态卡片：内核三态、节点摘要（含超限截断）、证书状态与自适应分隔线
 cat > "$BIN_DIR/systemctl" <<'EOF'
 #!/usr/bin/env bash
@@ -773,7 +813,53 @@ status_many=$(gum() { printf '%s\n' "${!#}"; }; show_status_bar | strip_ansi_out
 divider_min=$(grep '^─' <<<"$status_many")
 assert_eq "44" "$(printf '%s' "$divider_min" | status_bar_width)" "内容较窄时分隔线应保持最小宽度 44 列"
 
-# 4.14c 0 节点 + 未装内核 + 未配置证书
+# 4.15 H2、H3、REALITY 可同时搭建；移除 ACME 只清理依赖证书的节点
+nodes_write '{}'
+PUBLIC_IPV4='198.51.100.10'
+h2_deploy_out=$(
+  gum() {
+    if [[ "$1" == choose ]]; then
+      printf '%s\n' 'xhttp-h2 | mock' 'xhttp-h3 | mock' 'tcp | mock'
+    elif [[ "$1" == confirm ]]; then
+      return 1
+    fi
+  }
+  deploy_nodes_interactive </dev/null
+)
+assert_eq '198.51.100.10,sg-oracle-cdn.example.com' \
+  "$(nodes_read | jq -r '.["xhttp-h2"] | [.address, .sni] | join(",")')" "H2 复用公网 IP，SNI 使用节点前缀加 -cdn"
+h2_port=$(nodes_read | jq -r '.["xhttp-h2"].port')
+h3_port=$(nodes_read | jq -r '.["xhttp-h3"].port')
+[[ "$h2_deploy_out" == *"TCP 端口 $h2_port"* && "$h2_deploy_out" == *"UDP 端口 $h3_port"* ]] \
+  || { echo "H2/H3 应分别提示放行 TCP/UDP 端口" >&2; exit 1; }
+assert_eq '["h2","h3"]' "$(jq -c '[.inbounds[] | .streamSettings.tlsSettings.alpn[]?]' "$XRAY_CONFIG")" "H2/H3 应同时使用各自的 ALPN"
+if (nodes_read() { printf '%s\n' '{"xhttp-h2":{"sni":"h2.example.com"}}'; }; acme_domain_covers_nodes "newdom.org"); then
+  echo "仅有 H2 节点时也必须拒绝更换到不覆盖其 SNI 的证书域名" >&2; exit 1
+fi
+printf '%s\n' 'xhttp-h2 | mock' 'TLS 域名' 'TLS 域名' '保存并应用' > "$MOCK_STATE/gum_choose_queue"
+printf '%s\n' 'h2.other.net' 'deep.h2.example.com' > "$MOCK_STATE/gum_input_queue"
+h2_edit_out=$(manage_edit_node </dev/null 2>&1)
+[[ "$h2_edit_out" == *"TLS 域名不受当前 ACME 证书覆盖：h2.other.net"* &&
+   "$h2_edit_out" == *"TLS 域名不受当前 ACME 证书覆盖：deep.h2.example.com"* ]] \
+  || { echo "H2 编辑应拒绝证书覆盖范围外的 SNI: $h2_edit_out" >&2; exit 1; }
+assert_eq 'sg-oracle-cdn.example.com' "$(nodes_read | jq -r '.["xhttp-h2"].sni')" "非法 H2 SNI 不得保存"
+printf '%s\n' 'xhttp-h2 | mock' 'TLS 域名' '保存并应用' > "$MOCK_STATE/gum_choose_queue"
+printf '%s\n' 'Alt.Example.com' > "$MOCK_STATE/gum_input_queue"
+manage_edit_node </dev/null >/dev/null 2>&1
+assert_eq '198.51.100.10,alt.example.com' \
+  "$(nodes_read | jq -r '.["xhttp-h2"] | [.address, .sni] | join(",")')" "H2 可改为证书覆盖的 SNI，连接地址保持独立"
+(
+  gum() { :; }
+  ui_confirm() { return 0; }
+  ui_choose() {
+    if [[ -f "$TLS_DOMAIN_FILE" ]]; then printf '移除 ACME 证书\n'; else printf '返回主菜单\n'; fi
+  }
+  manage_tls </dev/null
+) >/dev/null
+assert_eq '["tcp"]' "$(nodes_read | jq -c 'keys')" "移除 ACME 应清理 H2 和 H3，并保留 REALITY"
+assert_eq '["rainbow-tcp"]' "$(jq -c '[.inbounds[].tag]' "$XRAY_CONFIG")" "移除 ACME 后 Xray 不应仍引用证书"
+
+# 4.16 0 节点 + 未装内核 + 未配置证书
 nodes_write '{}'
 rm -f "$XRAY_BIN" "$SING_BOX_BIN" "$ACME_CERT" "$ACME_KEY" "$TLS_DOMAIN_FILE"
 status_empty=$(gum() { printf '%s\n' "${!#}"; }; show_status_bar | strip_ansi_out)
@@ -783,5 +869,64 @@ status_empty=$(gum() { printf '%s\n' "${!#}"; }; show_status_bar | strip_ansi_ou
   || { echo "0 节点不应出现空括号: $status_empty" >&2; exit 1; }
 [[ "$status_empty" == *"证书   ○ 未配置"* ]] \
   || { echo "未配置 ACME 应显示 ○ 未配置: $status_empty" >&2; exit 1; }
+
+# 4.17 节点前缀：默认主机名展示、交互菜单修改与恢复默认、链接与子域名联动
+(
+  ui_title() { :; }
+  ui_pause() { :; }
+  gum() {
+    case "${1:-}" in
+      style) printf '%s\n' "${!#}" ;;
+      choose)
+        local line
+        IFS= read -r line < "$MOCK_STATE/prefix_choose_queue"
+        tail -n +2 "$MOCK_STATE/prefix_choose_queue" > "$MOCK_STATE/prefix_choose_queue.tmp"
+        mv "$MOCK_STATE/prefix_choose_queue.tmp" "$MOCK_STATE/prefix_choose_queue"
+        printf '%s\n' "$line"
+        ;;
+      input)
+        local line
+        IFS= read -r line < "$MOCK_STATE/prefix_input_queue"
+        tail -n +2 "$MOCK_STATE/prefix_input_queue" > "$MOCK_STATE/prefix_input_queue.tmp"
+        mv "$MOCK_STATE/prefix_input_queue.tmp" "$MOCK_STATE/prefix_input_queue"
+        printf '%s\n' "$line"
+        ;;
+    esac
+  }
+
+  assert_eq "sg-oracle" "$(node_host_prefix)" "未自定义时节点前缀应默认为主机名"
+  default_panel=$(show_status_bar | strip_ansi_out)
+  [[ "$default_panel" == *"前缀   sg-oracle (默认)"* ]] \
+    || { echo "默认主面板应展示主机名前缀及默认标识: $default_panel" >&2; exit 1; }
+
+  # 通过菜单修改为自定义前缀（含前后空格），并测试空白输入不覆盖
+  printf '%s\n' "修改节点前缀" "修改节点前缀" "返回主菜单" > "$MOCK_STATE/prefix_choose_queue"
+  printf '%s\n' "  tokyo-01  " "   " > "$MOCK_STATE/prefix_input_queue"
+  manage_node_prefix >/dev/null 2>&1
+
+  assert_eq "tokyo-01" "$(node_host_prefix)" "自定义节点前缀应去除前后空格并持久化"
+  has_custom_node_prefix || { echo "应标记为已自定义节点前缀" >&2; exit 1; }
+  custom_panel=$(show_status_bar | strip_ansi_out)
+  [[ "$custom_panel" == *"前缀   tokyo-01"* && "$custom_panel" != *"前缀   tokyo-01 (默认)"* ]] \
+    || { echo "自定义后主面板应直接展示新前缀: $custom_panel" >&2; exit 1; }
+
+  sample_tcp='{"core":"xray","type":"tcp","port":20001,"address":"1.2.3.4","warp":false,"uuid":"11111111-1111-1111-1111-111111111111","sni":"www.kernel.org","private_key":"p","public_key":"k","short_id":"abcd"}'
+  custom_uri=$(render_node_uri tcp "$sample_tcp")
+  [[ "$custom_uri" == *"#tokyo-01-TCP" ]] \
+    || { echo "分享链接应立即使用新的自定义节点前缀: $custom_uri" >&2; exit 1; }
+  assert_eq "tokyo-01-cdn" "$(node_subdomain_label cdn example.com)" "新建节点子域名应使用新的自定义前缀"
+
+  # 通过菜单恢复默认主机名
+  printf '%s\n' "恢复默认主机名" "返回主菜单" > "$MOCK_STATE/prefix_choose_queue"
+  manage_node_prefix >/dev/null 2>&1
+
+  assert_eq "sg-oracle" "$(node_host_prefix)" "恢复默认后应回退为主机名"
+  if has_custom_node_prefix; then
+    echo "恢复默认后不应保留自定义前缀文件" >&2; exit 1
+  fi
+  reset_panel=$(show_status_bar | strip_ansi_out)
+  [[ "$reset_panel" == *"前缀   sg-oracle (默认)"* ]] \
+    || { echo "恢复默认后主面板应重新标注 (默认): $reset_panel" >&2; exit 1; }
+)
 
 echo "==> 全部检查通过！"

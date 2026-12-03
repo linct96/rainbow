@@ -23,9 +23,12 @@ rb
 ### Xray
 - **VLESS + REALITY + TCP**
 - **VLESS + REALITY + XHTTP**
+- **VLESS + XHTTP + TLS H2**（仅 TCP 直连，需先配置 ACME 证书并放行 TCP 端口）
 - **VLESS + XHTTP + H3**（直连 QUIC，需先配置 ACME 证书并放行 UDP 端口）
 - **VLESS + TLS + WebSocket + Cloudflare CDN**（需先配置 ACME 证书，可选启用 VLESS ENC）
 - **VLESS + WebSocket + Cloudflare Tunnel**（支持 Quick 临时隧道与 Named 固定隧道，可选启用 VLESS ENC）
+
+> 有有效 ACME 证书时，WS CDN 默认 SNI 为 `<节点前缀>-ws.<证书根域名>`，XHTTP H2/H3 为 `<节点前缀>-cdn.<证书根域名>`，固定隧道预填 `<节点前缀>-tunnel.<证书根域名>`。节点前缀与分享链接一致，未自定义时使用服务器短主机名；XHTTP H2/H3 仍默认直连 IP。
 
 ### sing-box
 - **TUIC**

@@ -16,6 +16,7 @@ readonly SYSTEMD_DIR="${RAINBOW_SYSTEMD_DIR:-/etc/systemd/system}"
 
 readonly BIN_DIR="$RAINBOW_HOME/bin"
 readonly NODES_FILE="$RAINBOW_HOME/nodes.json"
+readonly NODE_PREFIX_FILE="$RAINBOW_HOME/prefix"
 readonly XRAY_HOME="$RAINBOW_HOME/xray"
 readonly XRAY_BIN="$XRAY_HOME/xray"
 readonly XRAY_CONFIG="$XRAY_HOME/config.json"
@@ -280,8 +281,70 @@ detect_reality_sni() {
   esac
 }
 
+trim_whitespace() {
+  local s=${1:-}
+  s=${s#"${s%%[![:space:]]*}"}
+  s=${s%"${s##*[![:space:]]}"}
+  printf '%s' "$s"
+}
+
+valid_node_prefix() {
+  local p=${1:-}
+  [[ -n "$p" ]] || return 1
+  [[ "$p" != *[[:cntrl:]]* ]] || return 1
+  (( ${#p} <= 64 ))
+}
+
+default_host_prefix() {
+  local h
+  h=$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)
+  trim_whitespace "$h"
+  printf '\n'
+}
+
+has_custom_node_prefix() {
+  local p=""
+  [[ -s "$NODE_PREFIX_FILE" ]] || return 1
+  IFS= read -r p < "$NODE_PREFIX_FILE" || true
+  p=$(trim_whitespace "$p")
+  [[ -n "$p" ]]
+}
+
 node_host_prefix() {
-  hostname -s 2>/dev/null || hostname
+  local p=""
+  if [[ -s "$NODE_PREFIX_FILE" ]]; then
+    IFS= read -r p < "$NODE_PREFIX_FILE" || true
+    p=$(trim_whitespace "$p")
+    if [[ -n "$p" ]]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+  fi
+  default_host_prefix
+}
+
+set_node_prefix() {
+  local p
+  p=$(trim_whitespace "${1:-}")
+  if [[ -z "$p" ]]; then
+    rm -f "$NODE_PREFIX_FILE"
+    return 0
+  fi
+  valid_node_prefix "$p" || return 1
+  install -d -m 0700 "$RAINBOW_HOME"
+  printf '%s\n' "$p" > "$NODE_PREFIX_FILE"
+  chmod 0600 "$NODE_PREFIX_FILE"
+}
+
+node_subdomain_label() {
+  local suffix=$1 domain=$2 prefix label
+  prefix=$(node_host_prefix || true)
+  label="${prefix:+${prefix}-}${suffix}"
+  # ACME 泛域名证书只覆盖一级子域名。
+  if [[ "$prefix" == *.* ]] || ! valid_domain "$prefix.$domain" || ! valid_domain "$label.$domain"; then
+    label=$suffix
+  fi
+  printf '%s\n' "$label"
 }
 
 github_asset_url() {
@@ -646,7 +709,7 @@ acme_renew() {
 acme_dependent_nodes() {
   nodes_read | jq -r '
     to_entries[]
-    | select(.key == "xhttp-h3" or .key == "ws" or .value.tls_mode == "acme")
+    | select(.key == "xhttp-h2" or .key == "xhttp-h3" or .key == "ws" or .value.tls_mode == "acme")
     | .key
   '
 }
@@ -656,7 +719,7 @@ acme_domain_covers_nodes() {
   local domain=$1
   nodes_read | jq -e --arg d "$domain" '
     [to_entries[]
-     | select(.key == "xhttp-h3" or .key == "ws" or .value.tls_mode == "acme")
+     | select(.key == "xhttp-h2" or .key == "xhttp-h3" or .key == "ws" or .value.tls_mode == "acme")
      | .value.sni // ""]
     | all(
         . == $d
@@ -760,7 +823,7 @@ manage_tls() {
           ui_pause
           continue
         fi
-        ui_confirm "确认移除 ACME 证书？依赖该证书的节点（H3 / WS CDN / ACME sing-box）将同步删除。" false || continue
+        ui_confirm "确认移除 ACME 证书？依赖该证书的节点（H2 / H3 / WS CDN / ACME sing-box）将同步删除。" false || continue
         systemctl disable --now "$ACME_TIMER" >/dev/null 2>&1 || true
         rm -f "$SYSTEMD_DIR/${ACME_TIMER}" "$SYSTEMD_DIR/${ACME_SERVICE}.service"
         systemctl daemon-reload || true
@@ -769,7 +832,7 @@ manage_tls() {
         # 清理依赖 ACME 证书的节点
         local next
         next=$(nodes_read | jq 'with_entries(select(
-          (.key != "xhttp-h3") and (.key != "ws") and (.value.tls_mode != "acme")
+          (.key != "xhttp-h2") and (.key != "xhttp-h3") and (.key != "ws") and (.value.tls_mode != "acme")
         ))')
         nodes_write "$next"
         local apply_failed=0
@@ -821,8 +884,9 @@ nodes_delete() {
 
 node_type_title() {
   case "$1" in
-    tcp)          printf 'VLESS REALITY TCP' ;;
-    xhttp)        printf 'VLESS REALITY XHTTP' ;;
+    tcp)          printf 'VLESS TCP REALITY' ;;
+    xhttp)        printf 'VLESS XHTTP REALITY' ;;
+    xhttp-h2)     printf 'VLESS XHTTP H2' ;;
     xhttp-h3)     printf 'VLESS XHTTP H3' ;;
     ws)           printf 'VLESS WS CF-CDN' ;;
     tunnel-quick) printf 'VLESS WS 临时隧道' ;;
@@ -838,6 +902,7 @@ node_short_tag() {
   case "$1" in
     tcp)          printf 'TCP' ;;
     xhttp)        printf 'XHTTP' ;;
+    xhttp-h2)     printf 'H2' ;;
     xhttp-h3)     printf 'H3' ;;
     ws)           printf 'WS' ;;
     tunnel-quick) printf 'TUNNEL' ;;
@@ -884,11 +949,12 @@ render_xray_config() {
     --arg acme_key "$ACME_KEY" '
     def make_inbound($k; $n):
       ($n.type) as $t |
+      ($t == "xhttp-h2" or $t == "xhttp-h3") as $xhttp_tls |
       (if $t == "tcp" then "tcp"
-       elif ($t == "xhttp" or $t == "xhttp-h3") then "xhttp"
+       elif ($t == "xhttp" or $xhttp_tls) then "xhttp"
        else "ws" end) as $net |
       (if ($t == "tcp" or $t == "xhttp") then "reality"
-       elif ($t == "xhttp-h3" or $t == "ws") then "tls"
+       elif ($xhttp_tls or $t == "ws") then "tls"
        else "none" end) as $sec |
       (if ($t == "tunnel-quick" or $t == "tunnel-named") then "127.0.0.1" else "::" end) as $listen |
       {
@@ -919,7 +985,7 @@ render_xray_config() {
             elif $sec == "tls" then
               {tlsSettings: ({
                 certificates: [{certificateFile: $acme_cert, keyFile: $acme_key}]
-              } + if $t == "xhttp-h3" then {alpn: ["h3"]} else {} end)}
+              } + if $xhttp_tls then {alpn: [($t | ltrimstr("xhttp-"))]} else {} end)}
             else {} end
         ),
         sniffing: {enabled: true, destOverride: ["http", "tls", "quic"]}
@@ -1028,8 +1094,8 @@ render_node_uri() {
       "vless://\(.uuid)@\($host):\(.port)?encryption=none&flow=xtls-rprx-vision&security=reality&sni=\(.sni)&fp=chrome&pbk=\(.public_key)&sid=\(.short_id)&type=tcp&headerType=none#\($tag)"
     elif .type == "xhttp" then
       "vless://\(.uuid)@\($host):\(.port)?encryption=none&security=reality&sni=\(.sni)&fp=chrome&pbk=\(.public_key)&sid=\(.short_id)&type=xhttp&path=\(.path | @uri)&mode=auto#\($tag)"
-    elif .type == "xhttp-h3" then
-      "vless://\(.uuid)@\($host):\(.port)?encryption=none&security=tls&sni=\(.sni)&alpn=h3&type=xhttp&path=\(.path | @uri)&mode=auto#\($tag)"
+    elif (.type == "xhttp-h2" or .type == "xhttp-h3") then
+      "vless://\(.uuid)@\($host):\(.port)?encryption=none&security=tls&sni=\(.sni)&alpn=\(.type | ltrimstr("xhttp-"))&type=xhttp&path=\(.path | @uri)&mode=auto#\($tag)"
     elif .type == "ws" then
       "vless://\(.uuid)@\($host):\(.client_port // .port)?encryption=\((.encryption // "none") | @uri)&security=tls&sni=\(.sni)&fp=chrome&type=ws&host=\(.sni)&path=\(.path | @uri)#\($tag)"
     elif (.type == "tunnel-quick" or .type == "tunnel-named") then
@@ -1457,9 +1523,11 @@ manage_edit_node() {
           "重置凭据 (UUID 与 REALITY 密钥)"
         )
         ;;
-      xhttp-h3)
+      xhttp-h2|xhttp-h3)
+        local transport="TCP"
+        [[ "$type" == "xhttp-h3" ]] && transport="UDP"
         items=(
-          "监听端口 (UDP)   : ${port}"
+          "监听端口 (${transport})   : ${port}"
           "连接地址         : ${address}"
           "TLS 域名         : ${sni}"
           "XHTTP 路径       : ${path}"
@@ -1561,6 +1629,17 @@ manage_edit_node() {
       "REALITY 伪装域名"*|"TLS 域名"*|"服务域名"*|"固定隧道域名"*|"TLS SNI"*)
         new_val=$(ui_input "新域名：" "$sni") || continue
         valid_domain "$new_val" || { ui_error "域名格式无效：$new_val"; ui_pause; continue; }
+        if [[ "$type" == "xhttp-h2" ]]; then
+          local cert_domain
+          cert_domain=$(acme_domain || true)
+          new_val=$(printf '%s' "$new_val" | tr '[:upper:]' '[:lower:]')
+          if [[ -z "$cert_domain" ]] || ! { [[ "$new_val" == "$cert_domain" ]] ||
+              [[ "$new_val" == *."$cert_domain" && "${new_val%."$cert_domain"}" != *.* ]]; }; then
+            ui_error "TLS 域名不受当前 ACME 证书覆盖：$new_val"
+            ui_pause
+            continue
+          fi
+        fi
         draft_json=$(jq -c --arg s "$new_val" '
           .sni = $s
           | if (.type == "ws" or .type == "tunnel-named") and (.preferred_address // "") == "" then
@@ -1763,14 +1842,15 @@ deploy_protocol_options() {
     printf '%s%s\n' "$line" "$tag"
   done < <(
     printf '%s\n' \
-      "tcp           |  VLESS REALITY TCP（推荐直连，免域名）" \
-      "xhttp         |  VLESS REALITY XHTTP（推荐直连，免域名）" \
+      "tcp           |  $(node_type_title tcp)（推荐直连，免域名）" \
+      "xhttp         |  $(node_type_title xhttp)（推荐直连，免域名）" \
       "hysteria2     |  Hysteria2（高速 UDP，抗弱网）" \
       "tuic          |  TUIC（QUIC 高速直连）" \
       "anytls        |  AnyTLS（轻量化直连）"
     if has_valid_acme; then
       printf '%s\n' \
-        "xhttp-h3      |  VLESS XHTTP H3（直连 QUIC，需 UDP 放行）" \
+        "xhttp-h2      |  $(node_type_title xhttp-h2)（直连 TLS，需 TCP 放行）" \
+        "xhttp-h3      |  $(node_type_title xhttp-h3)（直连 QUIC，需 UDP 放行）" \
         "ws            |  VLESS WS + Cloudflare CDN（套盾防封）"
     fi
     printf '%s\n' \
@@ -1787,7 +1867,7 @@ deploy_nodes_interactive() {
   if has_valid_acme; then
     gum style --foreground 42 "证书状态：ACME 已安装 ($(acme_domain), *.$(acme_domain))"
   else
-    gum style --faint "证书状态：未配置（仅显示免证书协议；如需 H3 / WS CDN 请先到「证书管理」申请）"
+    gum style --faint "证书状态：未配置（仅显示免证书协议；如需 H2 / H3 / WS CDN 请先到「证书管理」申请）"
   fi
   printf '\n'
 
@@ -1837,7 +1917,7 @@ deploy_nodes_interactive() {
 
   for t in "${selected_types[@]}"; do
     case "$t" in
-      tcp|xhttp|xhttp-h3|ws|tunnel-quick|tunnel-named) need_xray=1 ;;
+      tcp|xhttp|xhttp-h2|xhttp-h3|ws|tunnel-quick|tunnel-named) need_xray=1 ;;
       tuic|anytls|hysteria2) need_sb=1 ;;
     esac
   done
@@ -1851,7 +1931,7 @@ deploy_nodes_interactive() {
 
   for t in "${selected_types[@]}"; do
     case "$t" in
-      tcp|xhttp|xhttp-h3|tuic|anytls|hysteria2)
+      tcp|xhttp|xhttp-h2|xhttp-h3|tuic|anytls|hysteria2)
         if [[ -z "$public_ip" ]]; then
           public_ip=$(prompt_address "$PUBLIC_IPV6") || return 0
         fi
@@ -1872,7 +1952,7 @@ deploy_nodes_interactive() {
 
   for t in "${selected_types[@]}"; do
     local port client_port=0 address sni="" path="" uuid="" password="" priv="" pub="" sid=""
-    local preferred="" tls_mode="" cert_sha256="" node_json
+    local preferred="" tls_mode="" cert_sha256="" node_json cert_domain
 
     case "$t" in
       tcp|xhttp)
@@ -1888,24 +1968,31 @@ deploy_nodes_interactive() {
         uuid=$("$XRAY_BIN" uuid)
         ;;
 
-      xhttp-h3)
+      xhttp-h2|xhttp-h3)
+        local version="H2" transport="TCP"
+        if [[ "$t" == "xhttp-h3" ]]; then
+          version="H3"
+          transport="UDP"
+        fi
         port=$(random_port "$draft_nodes")
         address=$public_ip
-        sni="h3.$(acme_domain)"
+        cert_domain=$(acme_domain)
+        sni="$(node_subdomain_label cdn "$cert_domain").$cert_domain"
         path="/$(random_hex 6)"
         uuid=$("$XRAY_BIN" uuid)
         if is_ip_address "$address"; then
-          tips+=("XHTTP-H3：已默认直连 IP（${address}），无需配置 DNS 解析，请确保放行 UDP 端口 ${port}。")
+          tips+=("XHTTP-${version}：已默认直连 IP（${address}），无需配置 DNS 解析，请确保放行 ${transport} 端口 ${port}。")
         else
-          tips+=("XHTTP-H3：请确认 ${address} 已解析到服务器 IP（Cloudflare 关闭小黄云），并放行 UDP 端口 ${port}。")
+          tips+=("XHTTP-${version}：请确认 ${address} 已解析到服务器 IP（Cloudflare 关闭小黄云），并放行 ${transport} 端口 ${port}。")
         fi
         ;;
 
       ws)
         ui_info "配置 VLESS WS + Cloudflare CDN："
         local sub
-        sub=$(ui_input "子域名前缀（根域名 $(acme_domain)）：" "cdn") || return 0
-        sni="${sub}.$(acme_domain)"
+        cert_domain=$(acme_domain)
+        sub=$(ui_input "子域名前缀（根域名 ${cert_domain}）：" "$(node_subdomain_label ws "$cert_domain")") || return 0
+        sni="${sub}.${cert_domain}"
         valid_domain "$sni" || { ui_error "域名格式无效：$sni"; return 1; }
         preferred=$(prompt_optional_address "优选域名/IP（留空直接用 ${sni}）：" "" "可选") || return 0
         address=${preferred:-$sni}
@@ -1930,7 +2017,10 @@ deploy_nodes_interactive() {
       tunnel-named)
         ui_info "配置 Cloudflare 固定隧道："
         local default_host=""
-        has_valid_acme && default_host="tunnel.$(acme_domain)"
+        if has_valid_acme; then
+          cert_domain=$(acme_domain)
+          default_host="$(node_subdomain_label tunnel "$cert_domain").$cert_domain"
+        fi
         sni=$(ui_input "固定隧道域名：" "$default_host" "tunnel.example.com") || return 0
         valid_domain "$sni" || { ui_error "域名格式无效：$sni"; return 1; }
         named_token=$(gum input --password --prompt "Cloudflare Tunnel Token： " --prompt.foreground 212) || return 0
@@ -2033,7 +2123,7 @@ onboarding_wizard() {
     printf '\n'
     read -r -p "按 Enter 进入下一步..." _ || true
   else
-    gum style --faint "配置 Cloudflare ACME 泛域名证书后，可启用 H3 / WS CDN 节点，sing-box 也将使用正式证书。"
+    gum style --faint "配置 Cloudflare ACME 泛域名证书后，可启用 H2 / H3 / WS CDN 节点，sing-box 也将使用正式证书。"
     gum style --faint "如果没有域名，可直接跳过，使用 REALITY / 自签 sing-box / 临时隧道。"
     printf '\n'
     if ui_confirm "是否现在申请 Cloudflare ACME 证书？" false; then
@@ -2163,6 +2253,78 @@ acme_status_segment() {
   fi
 }
 
+prefix_status_segment() {
+  local prefix
+  prefix=$(node_host_prefix || true)
+  if [[ -z "$prefix" ]]; then
+    printf '\033[2m未设置\033[0m'
+  elif has_custom_node_prefix; then
+    printf '%s' "$prefix"
+  else
+    printf '%s \033[2m(默认)\033[0m' "$prefix"
+  fi
+}
+
+manage_node_prefix() {
+  while true; do
+    ui_title "节点前缀"
+    local current def_prefix
+    current=$(node_host_prefix || true)
+    def_prefix=$(default_host_prefix || true)
+    if has_custom_node_prefix; then
+      gum style --foreground 42 "当前前缀：${current}（自定义；默认主机名：${def_prefix:-未知}）"
+    else
+      gum style --faint "当前前缀：${current:-未设置}（默认主机名）"
+    fi
+    gum style --faint "用于生成分享链接名称（如 ${current:-node}-TCP）与新建节点的默认子域名。"
+    printf '\n'
+
+    local action
+    action=$(ui_choose "请选择操作：" \
+      "修改节点前缀" \
+      "恢复默认主机名" \
+      "返回主菜单") || return 0
+
+    case "$action" in
+      "修改节点前缀")
+        local new_prefix
+        new_prefix=$(ui_input "节点前缀名称：" "$current" "${def_prefix:-例如 sg-oracle}") || continue
+        new_prefix=$(trim_whitespace "$new_prefix")
+        if [[ -z "$new_prefix" ]]; then
+          ui_warn "节点前缀不能为空（如需恢复主机名请选择「恢复默认主机名」）"
+          ui_pause
+          continue
+        fi
+        if ! valid_node_prefix "$new_prefix"; then
+          ui_error "节点前缀格式无效（不能包含控制字符，且不超过 64 个字符）"
+          ui_pause
+          continue
+        fi
+        if ! set_node_prefix "$new_prefix"; then
+          ui_error "保存节点前缀失败"
+          ui_pause
+          continue
+        fi
+        ui_info "节点前缀已更新为：${new_prefix}（查看所有节点时立即生效）"
+        ui_pause
+        ;;
+      "恢复默认主机名")
+        if ! has_custom_node_prefix; then
+          ui_info "当前已使用默认主机名（${def_prefix:-未知}）"
+          ui_pause
+          continue
+        fi
+        set_node_prefix ""
+        ui_info "已恢复为默认主机名：$(default_host_prefix)"
+        ui_pause
+        ;;
+      "返回主菜单")
+        return 0
+        ;;
+    esac
+  done
+}
+
 status_bar_width() {
   sed $'s/\033\\[[0-9;]*m//g' | jq -Rs '
     split("\n") | map(
@@ -2175,11 +2337,12 @@ status_bar_width() {
 }
 
 show_status_bar() {
-  local nodes_json xray_seg sb_seg nodes_seg acme_seg v4_seg v6_seg
+  local nodes_json xray_seg sb_seg nodes_seg prefix_seg acme_seg v4_seg v6_seg
   nodes_json=$(nodes_read)
   xray_seg=$(core_status_segment "Xray" "$XRAY_BIN" "$XRAY_SERVICE")
   sb_seg=$(core_status_segment "sing-box" "$SING_BOX_BIN" "$SING_BOX_SERVICE")
   nodes_seg=$(nodes_summary_segment "$nodes_json")
+  prefix_seg=$(prefix_status_segment)
   acme_seg=$(acme_status_segment)
 
   if [[ -n "$PUBLIC_IPV4" ]]; then
@@ -2193,23 +2356,24 @@ show_status_bar() {
     v6_seg=$'\033[2m未探测到\033[0m'
   fi
 
-  local line_core line_nodes line_acme line_v4 line_v6 width divider=""
+  local line_core line_nodes line_prefix line_acme line_v4 line_v6 width divider=""
   line_core=$(printf '\033[2m核心\033[0m   %s   %s' "$xray_seg" "$sb_seg")
   line_nodes=$(printf '\033[2m节点\033[0m   %s' "$nodes_seg")
+  line_prefix=$(printf '\033[2m前缀\033[0m   %s' "$prefix_seg")
   line_acme=$(printf '\033[2m证书\033[0m   %s' "$acme_seg")
   line_v4=$(printf '\033[2mIPv4\033[0m   %s' "$v4_seg")
   line_v6=$(printf '\033[2mIPv6\033[0m   %s' "$v6_seg")
 
-  width=$(printf '%s\n%s\n%s\n%s\n%s\n' \
-    "$line_core" "$line_nodes" "$line_acme" "$line_v4" "$line_v6" | status_bar_width)
+  width=$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+    "$line_core" "$line_nodes" "$line_prefix" "$line_acme" "$line_v4" "$line_v6" | status_bar_width)
   local i
   for (( i = 0; i < width; i++ )); do
     divider+="─"
   done
 
   local content
-  content=$(printf '%s\n%s\n%s\n\033[2m%s\033[0m\n%s\n%s' \
-    "$line_core" "$line_nodes" "$line_acme" "$divider" "$line_v4" "$line_v6")
+  content=$(printf '%s\n%s\n%s\n%s\n\033[2m%s\033[0m\n%s\n%s' \
+    "$line_core" "$line_nodes" "$line_prefix" "$line_acme" "$divider" "$line_v4" "$line_v6")
 
   gum style --border rounded --border-foreground 240 --padding "0 1" --margin "0 0 1 0" "$content"
 }
@@ -2243,6 +2407,7 @@ main_menu() {
       "编辑节点" \
       "卸载节点" \
       "证书管理" \
+      "节点前缀" \
       "更新脚本" \
       "一键卸载" \
       "退出") || exit 0
@@ -2253,6 +2418,7 @@ main_menu() {
       "编辑节点")     manage_edit_node || true; ui_pause ;;
       "卸载节点")     manage_remove_nodes || true; ui_pause ;;
       "证书管理")     manage_tls ;;
+      "节点前缀")     manage_node_prefix ;;
       "更新脚本")     update_rainbow || true; ui_pause ;;
       "一键卸载")     uninstall_rainbow ;;
       "退出")         exit 0 ;;
