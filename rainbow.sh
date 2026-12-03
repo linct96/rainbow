@@ -8,6 +8,7 @@ set -Eeuo pipefail
 # ==============================================================================
 
 readonly RAINBOW_URL="https://raw.githubusercontent.com/linct96/rainbow/main/rainbow.sh"
+readonly GUM_VERSION="0.17.0"
 readonly RAINBOW_BIN="${RAINBOW_BIN:-/usr/local/bin/rb}"
 readonly RAINBOW_HOME="${RAINBOW_HOME:-/root/rainbow}"
 readonly SYSTEMD_DIR="${RAINBOW_SYSTEMD_DIR:-/etc/systemd/system}"
@@ -219,13 +220,19 @@ ensure_base_deps() {
 }
 
 ensure_gum() {
-  command -v gum >/dev/null 2>&1 && return 0
+  # gum v2.0.x 存在多选空格键失效的上游回归 (charmbracelet/gum#1143)，固定安装 v0.17.0 保证空格切换生效
+  if [[ -x "$BIN_DIR/gum" ]] && "$BIN_DIR/gum" --version 2>/dev/null | grep -q "v${GUM_VERSION}"; then
+    return 0
+  fi
+  if [[ ! -x "$BIN_DIR/gum" ]] && command -v gum >/dev/null 2>&1 \
+    && ! gum --version 2>/dev/null | grep -qE "v2\.0\."; then
+    return 0
+  fi
   local arch gum_arch url tmp bin
   arch=$(detect_arch)
   [[ "$arch" == "amd64" ]] && gum_arch="x86_64" || gum_arch="arm64"
-  ui_info "首次运行，正在安装 gum..."
-  url=$(github_asset_url "charmbracelet/gum" "^gum_.*_Linux_${gum_arch}\\.tar\\.gz$")
-  [[ -n "$url" ]] || die "未找到适用于 Linux/${gum_arch} 的 gum 安装包"
+  ui_info "正在安装 gum v${GUM_VERSION}..."
+  url="https://github.com/charmbracelet/gum/releases/download/v${GUM_VERSION}/gum_${GUM_VERSION}_Linux_${gum_arch}.tar.gz"
   tmp=$(mktemp -d)
   download_file "$url" "$tmp/gum.tar.gz"
   tar -xzf "$tmp/gum.tar.gz" -C "$tmp"
