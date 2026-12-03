@@ -166,18 +166,22 @@ nodes_delete '["xhttp","tunnel-quick","anytls"]'
 assert_eq "1" "$(render_xray_config | jq '.outbounds | length')" "无 WARP 时 Xray 仅保留 direct"
 assert_eq "0" "$(render_sing_box_config | jq '(.endpoints // []) | length')" "无 WARP 时 sing-box 不含 endpoint"
 
-# 验证引导协议列表随 ACME 证书动态过滤
-opts_no_acme=$(wizard_protocol_options)
+# 验证搭建协议列表随 ACME 证书与已搭建状态动态展示
+opts_no_acme=$(deploy_protocol_options)
 [[ "$opts_no_acme" != *"xhttp-h3"* && "$opts_no_acme" != *"ws "* ]] \
   || { echo "无 ACME 证书时不应列出需证书协议" >&2; exit 1; }
-[[ "$opts_no_acme" == *"tcp "* && "$opts_no_acme" == *"hysteria2 "* ]] \
-  || { echo "无 ACME 证书时应列出免证书协议" >&2; exit 1; }
+[[ $(grep '^tcp ' <<<"$opts_no_acme") == *"[已搭建]"* ]] \
+  || { echo "已搭建的协议应标注 [已搭建]" >&2; exit 1; }
+[[ $(grep '^hysteria2 ' <<<"$opts_no_acme") == *"[已搭建]"* ]] \
+  || { echo "已搭建的 sing-box 协议应标注 [已搭建]" >&2; exit 1; }
+[[ $(grep '^anytls ' <<<"$opts_no_acme") != *"[已搭建]"* ]] \
+  || { echo "已删除的协议不应标注 [已搭建]" >&2; exit 1; }
 
 mkdir -p "$(dirname "$ACME_CERT")"
 cp "$SELF_CERT" "$ACME_CERT"
 cp "$SELF_KEY" "$ACME_KEY"
 printf 'example.com\n' > "$TLS_DOMAIN_FILE"
-opts_with_acme=$(wizard_protocol_options)
+opts_with_acme=$(deploy_protocol_options)
 [[ "$opts_with_acme" == *"xhttp-h3 "* && "$opts_with_acme" == *"ws "* ]] \
   || { echo "有 ACME 证书时应列出 H3 与 WS CDN 协议" >&2; exit 1; }
 

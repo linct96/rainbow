@@ -983,18 +983,8 @@ EOF
 }
 
 # ==============================================================================
-# 节点搭建：Xray 与 sing-box
+# 节点通用辅助
 # ==============================================================================
-
-prompt_port() {
-  local default_port port
-  default_port=$(random_port)
-  while true; do
-    port=$(ui_input "监听端口：" "$default_port") || return 1
-    valid_port "$port" && { printf '%s\n' "$port"; return 0; }
-    ui_warn "请输入 1-65535 之间的有效端口号"
-  done
-}
 
 prompt_address() {
   local default_addr=${1:-} addr
@@ -1006,15 +996,6 @@ prompt_address() {
   done
 }
 
-prompt_warp() {
-  if ui_confirm "是否通过 WARP 出站？" false; then
-    ensure_warp || return 1
-    printf 'true\n'
-  else
-    printf 'false\n'
-  fi
-}
-
 generate_vless_enc() {
   local out dec enc
   out=$("$XRAY_BIN" vlessenc) || return 1
@@ -1022,219 +1003,6 @@ generate_vless_enc() {
   enc=$(awk -F '"' '/"encryption"/ {v=$4} END {print v}' <<<"$out")
   [[ -n "$dec" && -n "$enc" ]] || return 1
   printf '%s\t%s\n' "$dec" "$enc"
-}
-
-setup_xray_node() {
-  local type=$1
-  ensure_xray || return 1
-
-  local port address sni path warp uuid priv="" pub="" sid="" dec="none" enc="none"
-  local preferred="" token=""
-
-  case "$type" in
-    tcp|xhttp)
-      port=$(prompt_port) || return 0
-      address=$(prompt_address) || return 0
-      sni=$(ui_input "REALITY 伪装域名：" "$(detect_reality_sni)") || return 0
-      valid_domain "$sni" || { ui_error "域名格式无效：$sni"; return 1; }
-      [[ "$type" == "xhttp" ]] && { path=$(ui_input "XHTTP 路径：" "/$(random_hex 6)") || return 0; }
-      warp=$(prompt_warp) || return 1
-      local keys
-      keys=$("$XRAY_BIN" x25519)
-      priv=$(awk -F ': *' 'tolower($1) ~ /^private/ {print $2; exit}' <<<"$keys")
-      pub=$(awk -F ': *' 'tolower($1) ~ /^(password|public)/ {print $2; exit}' <<<"$keys")
-      sid=$(random_hex 8)
-      ;;
-
-    xhttp-h3)
-      has_valid_acme || { ui_warn "XHTTP + H3 需要先在「证书管理」中申请 ACME 证书"; return 1; }
-      port=$(prompt_port) || return 0
-      sni=$(ui_input "TLS 域名：" "h3.$(acme_domain)") || return 0
-      valid_domain "$sni" || { ui_error "域名格式无效：$sni"; return 1; }
-      address=$(prompt_address "$sni") || return 0
-      path=$(ui_input "XHTTP 路径：" "/$(random_hex 6)") || return 0
-      warp=$(prompt_warp) || return 1
-      ;;
-
-    ws)
-      has_valid_acme || { ui_warn "WS + Cloudflare CDN 需要先在「证书管理」中申请 ACME 证书"; return 1; }
-      local sub
-      sub=$(ui_input "子域名前缀（根域名 $(acme_domain)）：" "cdn") || return 0
-      sni="${sub}.$(acme_domain)"
-      valid_domain "$sni" || { ui_error "域名格式无效：$sni"; return 1; }
-      preferred=$(ui_input "优选域名/IP（留空直接用 ${sni}）：" "" "可选") || return 0
-      address=${preferred:-$sni}
-      port=$(ui_choose "选择 Cloudflare HTTPS 代理端口：" 443 2053 2083 2087 2096 8443) || return 0
-      path=$(ui_input "WebSocket 路径：" "/$(random_hex 6)") || return 0
-      if ui_confirm "是否启用 VLESS ENC（仅新版 Xray 客户端支持）？" false; then
-        IFS=$'\t' read -r dec enc < <(generate_vless_enc) || { ui_error "生成 VLESS ENC 密钥失败"; return 1; }
-      fi
-      warp=$(prompt_warp) || return 1
-      ;;
-
-    tunnel-quick)
-      port=$(random_port)
-      preferred=$(ui_input "优选域名/IP（留空使用临时域名）：" "" "可选") || return 0
-      address=${preferred:-pending.trycloudflare.com}
-      sni="pending.trycloudflare.com"
-      path=$(ui_input "WebSocket 路径：" "/$(random_hex 6)") || return 0
-      if ui_confirm "是否启用 VLESS ENC（仅新版 Xray 客户端支持）？" false; then
-        IFS=$'\t' read -r dec enc < <(generate_vless_enc) || { ui_error "生成 VLESS ENC 密钥失败"; return 1; }
-      fi
-      warp=$(prompt_warp) || return 1
-      ;;
-
-    tunnel-named)
-      local default_host=""
-      has_valid_acme && default_host="tunnel.$(acme_domain)"
-      sni=$(ui_input "固定隧道域名：" "$default_host" "tunnel.example.com") || return 0
-      valid_domain "$sni" || { ui_error "域名格式无效：$sni"; return 1; }
-      token=$(gum input --password --prompt "Cloudflare Tunnel Token： " --prompt.foreground 212) || return 0
-      [[ -n "$token" ]] || { ui_error "Token 不能为空"; return 1; }
-      preferred=$(ui_input "优选域名/IP（留空直接用 ${sni}）：" "" "可选") || return 0
-      address=${preferred:-$sni}
-      port=$(random_port)
-      path=$(ui_input "WebSocket 路径：" "/$(random_hex 6)") || return 0
-      if ui_confirm "是否启用 VLESS ENC（仅新版 Xray 客户端支持）？" false; then
-        IFS=$'\t' read -r dec enc < <(generate_vless_enc) || { ui_error "生成 VLESS ENC 密钥失败"; return 1; }
-      fi
-      warp=$(prompt_warp) || return 1
-      ;;
-  esac
-
-  [[ -n "${path:-}" && "$path" != /* ]] && path="/$path"
-  uuid=$("$XRAY_BIN" uuid)
-
-  local node_json
-  node_json=$(jq -n \
-    --arg type "$type" \
-    --argjson port "$port" \
-    --arg address "$address" \
-    --argjson warp "$warp" \
-    --arg uuid "$uuid" \
-    --arg sni "${sni:-}" \
-    --arg path "${path:-}" \
-    --arg private_key "$priv" \
-    --arg public_key "$pub" \
-    --arg short_id "$sid" \
-    --arg decryption "$dec" \
-    --arg encryption "$enc" \
-    --arg preferred_address "$preferred" '
-    {
-      core: "xray", type: $type, port: $port, address: $address, warp: $warp,
-      uuid: $uuid, sni: $sni, path: $path,
-      private_key: $private_key, public_key: $public_key, short_id: $short_id,
-      decryption: $decryption, encryption: $encryption,
-      preferred_address: $preferred_address
-    }')
-
-  nodes_set "$type" "$node_json"
-  apply_core xray || return 1
-
-  if [[ "$type" == "tunnel-quick" ]]; then
-    setup_quick_tunnel_service "$port" || return 1
-    node_json=$(nodes_read | jq -c '.["tunnel-quick"]')
-  elif [[ "$type" == "tunnel-named" ]]; then
-    setup_named_tunnel_service "$token" || return 1
-    ui_info "请在 Cloudflare Zero Trust Published Application 中配置："
-    printf '  Hostname: %s\n  Service:  http://127.0.0.1:%s\n\n' "$sni" "$port"
-  fi
-
-  ui_info "$(node_type_title "$type") 节点已生效！"
-  printf '\n%s\n' "$(render_node_uri "$type" "$node_json")"
-}
-
-setup_sing_box_node() {
-  local type=$1
-  ensure_sing_box || return 1
-
-  local port address warp uuid="" password tls_mode sni cert_sha256=""
-  port=$(prompt_port) || return 0
-  address=$(prompt_address) || return 0
-  warp=$(prompt_warp) || return 1
-
-  if has_valid_acme; then
-    local root_domain
-    root_domain=$(acme_domain)
-    tls_mode="acme"
-    sni=$root_domain
-    if [[ "$address" == *."$root_domain" && "${address%."$root_domain"}" != *.* ]]; then
-      sni=$address
-    fi
-  else
-    ensure_self_signed_cert || { ui_error "生成自签证书失败"; return 1; }
-    tls_mode="self"
-    sni=$SELF_SNI
-    [[ "$type" == "hysteria2" ]] && cert_sha256=$(cert_sha256_pin "$SELF_CERT")
-  fi
-
-  [[ "$type" == "tuic" ]] && uuid=$("$SING_BOX_BIN" generate uuid)
-  password=$(random_hex 16)
-
-  local node_json
-  node_json=$(jq -n \
-    --arg type "$type" \
-    --argjson port "$port" \
-    --arg address "$address" \
-    --argjson warp "$warp" \
-    --arg uuid "$uuid" \
-    --arg password "$password" \
-    --arg sni "$sni" \
-    --arg tls_mode "$tls_mode" \
-    --arg cert_sha256 "$cert_sha256" '
-    {
-      core: "sing-box", type: $type, port: $port, address: $address, warp: $warp,
-      uuid: $uuid, password: $password, sni: $sni,
-      tls_mode: $tls_mode, cert_sha256: $cert_sha256
-    }')
-
-  nodes_set "$type" "$node_json"
-  apply_core sing-box || return 1
-
-  ui_info "$(node_type_title "$type") 节点已生效！"
-  printf '\n%s\n' "$(render_node_uri "$type" "$node_json")"
-}
-
-menu_xray() {
-  while true; do
-    ui_title "搭建 Xray 节点"
-    local choice
-    choice=$(ui_choose "选择协议（同协议再次搭建将覆盖重建）：" \
-      "VLESS + REALITY + TCP" \
-      "VLESS + REALITY + XHTTP" \
-      "VLESS + XHTTP + H3 (需 ACME 证书)" \
-      "VLESS + TLS + WS + Cloudflare CDN (需 ACME 证书)" \
-      "VLESS + WS + Cloudflare 临时隧道 (Quick Tunnel)" \
-      "VLESS + WS + Cloudflare 固定隧道 (Named Tunnel)" \
-      "返回主菜单") || return 0
-    case "$choice" in
-      "VLESS + REALITY + TCP")                          setup_xray_node tcp || true; ui_pause ;;
-      "VLESS + REALITY + XHTTP")                        setup_xray_node xhttp || true; ui_pause ;;
-      "VLESS + XHTTP + H3 (需 ACME 证书)")              setup_xray_node xhttp-h3 || true; ui_pause ;;
-      "VLESS + TLS + WS + Cloudflare CDN (需 ACME 证书)") setup_xray_node ws || true; ui_pause ;;
-      "VLESS + WS + Cloudflare 临时隧道 (Quick Tunnel)") setup_xray_node tunnel-quick || true; ui_pause ;;
-      "VLESS + WS + Cloudflare 固定隧道 (Named Tunnel)") setup_xray_node tunnel-named || true; ui_pause ;;
-      "返回主菜单") return 0 ;;
-    esac
-  done
-}
-
-menu_sing_box() {
-  while true; do
-    ui_title "搭建 sing-box 节点"
-    local choice
-    choice=$(ui_choose "选择协议（同协议再次搭建将覆盖重建）：" \
-      "TUIC" \
-      "AnyTLS" \
-      "Hysteria2" \
-      "返回主菜单") || return 0
-    case "$choice" in
-      "TUIC")       setup_sing_box_node tuic || true; ui_pause ;;
-      "AnyTLS")     setup_sing_box_node anytls || true; ui_pause ;;
-      "Hysteria2")  setup_sing_box_node hysteria2 || true; ui_pause ;;
-      "返回主菜单") return 0 ;;
-    esac
-  done
 }
 
 # ==============================================================================
@@ -1620,98 +1388,84 @@ uninstall_rainbow() {
 }
 
 # ==============================================================================
-# 首次运行线性引导
+# 统一节点搭建与首次引导
 # ==============================================================================
 
-wizard_protocol_options() {
-  printf '%s\n' \
-    "tcp           |  VLESS REALITY TCP（推荐直连，免域名）" \
-    "xhttp         |  VLESS REALITY XHTTP（推荐直连，免域名）" \
-    "hysteria2     |  Hysteria2（高速 UDP，抗弱网）" \
-    "tuic          |  TUIC（QUIC 高速直连）" \
-    "anytls        |  AnyTLS（轻量化直连）"
-  if has_valid_acme; then
+deploy_protocol_options() {
+  local nodes_json line key tag
+  nodes_json=$(nodes_read)
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    key=$(awk '{print $1}' <<<"$line")
+    tag=""
+    jq -e --arg k "$key" 'has($k)' <<<"$nodes_json" >/dev/null 2>&1 && tag=" [已搭建]"
+    printf '%s%s\n' "$line" "$tag"
+  done < <(
     printf '%s\n' \
-      "xhttp-h3      |  VLESS XHTTP H3（直连 QUIC，需 UDP 放行）" \
-      "ws            |  VLESS WS + Cloudflare CDN（套盾防封）"
-  fi
-  printf '%s\n' \
-    "tunnel-quick  |  Cloudflare 临时隧道（免域名穿透，测试用）" \
-    "tunnel-named  |  Cloudflare 固定隧道（自有域名穿透）"
+      "tcp           |  VLESS REALITY TCP（推荐直连，免域名）" \
+      "xhttp         |  VLESS REALITY XHTTP（推荐直连，免域名）" \
+      "hysteria2     |  Hysteria2（高速 UDP，抗弱网）" \
+      "tuic          |  TUIC（QUIC 高速直连）" \
+      "anytls        |  AnyTLS（轻量化直连）"
+    if has_valid_acme; then
+      printf '%s\n' \
+        "xhttp-h3      |  VLESS XHTTP H3（直连 QUIC，需 UDP 放行）" \
+        "ws            |  VLESS WS + Cloudflare CDN（套盾防封）"
+    fi
+    printf '%s\n' \
+      "tunnel-quick  |  Cloudflare 临时隧道（免域名穿透，测试用）" \
+      "tunnel-named  |  Cloudflare 固定隧道（自有域名穿透）"
+  )
 }
 
-onboarding_wizard() {
-  # ---- 步骤 1/3：域名与证书 ----
-  ui_title "快速引导 (1/3) · 域名与证书"
-  if has_valid_acme; then
-    gum style --foreground 42 "已检测到有效 ACME 证书 ($(acme_domain))，将自动复用。"
-    printf '\n'
-    read -r -p "按 Enter 进入下一步..." _ || true
-  else
-    gum style --faint "配置 Cloudflare ACME 泛域名证书后，可启用 H3 / WS CDN 节点，sing-box 也将使用正式证书。"
-    gum style --faint "如果没有域名，可直接跳过，使用 REALITY / 自签 sing-box / 临时隧道。"
-    printf '\n'
-    if ui_confirm "是否现在申请 Cloudflare ACME 证书？" false; then
-      while true; do
-        if configure_acme_interactive && has_valid_acme; then
-          printf '\n'
-          read -r -p "证书已安装生效，按 Enter 进入下一步..." _ || true
-          break
-        fi
-        printf '\n'
-        ui_warn "ACME 证书未能成功安装。"
-        local retry_action
-        retry_action=$(ui_choose "请选择下一步：" \
-          "重新申请证书" \
-          "跳过证书，继续无证书部署" \
-          "退出引导，返回主菜单") || return 0
-        case "$retry_action" in
-          "重新申请证书")
-            printf '\n'
-            ;;
-          "跳过证书，继续无证书部署")
-            break
-            ;;
-          "退出引导，返回主菜单")
-            return 0
-            ;;
-        esac
-      done
-    fi
-  fi
+deploy_nodes_interactive() {
+  local select_title=${1:-搭建节点}
+  local deploy_title=${2:-搭建节点 · 参数确认与部署}
 
-  # ---- 步骤 2/3：选择要搭建的节点 ----
-  ui_title "快速引导 (2/3) · 选择节点"
+  ui_title "$select_title"
   if has_valid_acme; then
     gum style --foreground 42 "证书状态：ACME 已安装 ($(acme_domain), *.$(acme_domain))"
   else
-    gum style --faint "证书状态：未配置（仅显示无需 ACME 证书的协议）"
+    gum style --faint "证书状态：未配置（仅显示免证书协议；如需 H3 / WS CDN 请先到「证书管理」申请）"
   fi
   printf '\n'
+
   local -a proto_options=()
   local line chosen
   while IFS= read -r line; do
     [[ -n "$line" ]] && proto_options+=("$line")
-  done < <(wizard_protocol_options)
+  done < <(deploy_protocol_options)
 
   chosen=$(gum choose --no-limit --cursor.foreground 212 --selected.foreground 212 \
-    --header "空格勾选要安装的协议（可多选），回车继续（Esc 返回主菜单）：" \
+    --header "空格勾选要搭建的协议（可多选），回车继续（Esc 返回主菜单）：" \
     "${proto_options[@]}") || return 0
   if [[ -z "$chosen" ]]; then
-    ui_warn "未选择任何节点，进入主菜单。"
+    ui_warn "未选择任何节点。"
     return 0
   fi
 
-  local -a selected_types=()
-  local t
+  local -a selected_types=() existing=()
+  local existing_nodes t
+  existing_nodes=$(nodes_read)
   while IFS= read -r t; do
-    [[ -n "$t" ]] && selected_types+=("$t")
+    [[ -n "$t" ]] || continue
+    selected_types+=("$t")
+    if jq -e --arg k "$t" 'has($k)' <<<"$existing_nodes" >/dev/null 2>&1; then
+      existing+=("$(node_type_title "$t")")
+    fi
   done < <(printf '%s\n' "$chosen" | awk '{print $1}')
 
-  # ---- 步骤 3/3：统一选项与极简部署 ----
-  ui_title "快速引导 (3/3) · 参数确认与部署"
+  if [[ ${#existing[@]} -gt 0 ]]; then
+    local existing_names
+    existing_names=$(IFS='、'; printf '%s' "${existing[*]}")
+    printf '\n'
+    ui_warn "以下协议已存在，继续将覆盖重建（微调参数请使用「编辑节点」）：${existing_names}"
+    ui_confirm "确认覆盖重建？" false || return 0
+  fi
+
+  ui_title "$deploy_title"
   local warp="false"
-  if ui_confirm "是否让所选节点默认走 WARP 出站？" false; then
+  if ui_confirm "是否让本次所选节点默认走 WARP 出站？" false; then
     ensure_warp || return 1
     warp="true"
   fi
@@ -1734,7 +1488,6 @@ onboarding_wizard() {
     ensure_sing_box || return 1
   fi
 
-  # 直连节点统一探测一次公网 IPv4
   for t in "${selected_types[@]}"; do
     case "$t" in
       tcp|xhttp|tuic|anytls|hysteria2)
@@ -1746,7 +1499,6 @@ onboarding_wizard() {
     esac
   done
 
-  # REALITY 节点统一探测一次地区推荐伪装域名
   for t in "${selected_types[@]}"; do
     if [[ "$t" == "tcp" || "$t" == "xhttp" ]]; then
       reality_sni=$(detect_reality_sni)
@@ -1754,7 +1506,6 @@ onboarding_wizard() {
     fi
   done
 
-  # 逐个生成并写入 nodes.json（仅对专属必填项交互）
   for t in "${selected_types[@]}"; do
     local port address sni="" path="" uuid="" password="" priv="" pub="" sid=""
     local preferred="" tls_mode="" cert_sha256="" node_json
@@ -1868,7 +1619,6 @@ onboarding_wizard() {
     nodes_set "$t" "$node_json"
   done
 
-  # 统一应用各内核配置与隧道服务
   if (( need_xray )); then
     apply_core xray || return 1
   fi
@@ -1882,8 +1632,17 @@ onboarding_wizard() {
     setup_named_tunnel_service "$named_token" || return 1
   fi
 
-  # ---- 完成展示 ----
-  show_all_nodes
+  ui_title "部署完成"
+  local latest_nodes n_json n_egress n_port n_uri
+  latest_nodes=$(nodes_read)
+  for t in "${selected_types[@]}"; do
+    n_json=$(jq -c --arg k "$t" '.[$k]' <<<"$latest_nodes")
+    n_egress=$(jq -r 'if .warp then "WARP" else "直出" end' <<<"$n_json")
+    n_port=$(jq -r '.port' <<<"$n_json")
+    n_uri=$(render_node_uri "$t" "$n_json")
+    gum style --foreground 212 --bold "$(node_type_title "$t")  [端口: ${n_port} | 出站: ${n_egress}]"
+    printf '%s\n\n' "$n_uri"
+  done
   if [[ ${#tips[@]} -gt 0 ]]; then
     local tip
     gum style --foreground 214 --bold "后续配置提醒："
@@ -1892,8 +1651,52 @@ onboarding_wizard() {
     done
     printf '\n'
   fi
-  gum style --faint "部署完成！后续随时运行 rb 即可打开管理菜单。"
+  gum style --faint "需要微调端口、域名、路径或 WARP 出站，请使用主菜单「编辑节点」。"
   ui_pause
+}
+
+onboarding_wizard() {
+  # ---- 步骤 1/3：域名与证书 ----
+  ui_title "快速引导 (1/3) · 域名与证书"
+  if has_valid_acme; then
+    gum style --foreground 42 "已检测到有效 ACME 证书 ($(acme_domain))，将自动复用。"
+    printf '\n'
+    read -r -p "按 Enter 进入下一步..." _ || true
+  else
+    gum style --faint "配置 Cloudflare ACME 泛域名证书后，可启用 H3 / WS CDN 节点，sing-box 也将使用正式证书。"
+    gum style --faint "如果没有域名，可直接跳过，使用 REALITY / 自签 sing-box / 临时隧道。"
+    printf '\n'
+    if ui_confirm "是否现在申请 Cloudflare ACME 证书？" false; then
+      while true; do
+        if configure_acme_interactive && has_valid_acme; then
+          printf '\n'
+          read -r -p "证书已安装生效，按 Enter 进入下一步..." _ || true
+          break
+        fi
+        printf '\n'
+        ui_warn "ACME 证书未能成功安装。"
+        local retry_action
+        retry_action=$(ui_choose "请选择下一步：" \
+          "重新申请证书" \
+          "跳过证书，继续无证书部署" \
+          "退出引导，返回主菜单") || return 0
+        case "$retry_action" in
+          "重新申请证书")
+            printf '\n'
+            ;;
+          "跳过证书，继续无证书部署")
+            break
+            ;;
+          "退出引导，返回主菜单")
+            return 0
+            ;;
+        esac
+      done
+    fi
+  fi
+
+  # ---- 步骤 2/3 & 3/3：选择并一键部署 ----
+  deploy_nodes_interactive "快速引导 (2/3) · 选择节点" "快速引导 (3/3) · 参数确认与部署" || return 1
 }
 
 # ==============================================================================
@@ -1972,8 +1775,7 @@ main_menu() {
     local action
     action=$(ui_choose "请选择操作：" \
       "查看所有节点" \
-      "搭建 Xray 节点" \
-      "搭建 sing-box 节点" \
+      "搭建节点" \
       "编辑节点" \
       "卸载节点" \
       "证书管理" \
@@ -1982,15 +1784,14 @@ main_menu() {
       "退出") || exit 0
 
     case "$action" in
-      "查看所有节点")       show_all_nodes; ui_pause ;;
-      "搭建 Xray 节点")     menu_xray ;;
-      "搭建 sing-box 节点") menu_sing_box ;;
-      "编辑节点")           manage_edit_node || true; ui_pause ;;
-      "卸载节点")           manage_remove_nodes || true; ui_pause ;;
-      "证书管理")           manage_tls ;;
-      "更新脚本")           update_rainbow || true; ui_pause ;;
-      "一键卸载")           uninstall_rainbow ;;
-      "退出")               exit 0 ;;
+      "查看所有节点") show_all_nodes; ui_pause ;;
+      "搭建节点")     deploy_nodes_interactive || true ;;
+      "编辑节点")     manage_edit_node || true; ui_pause ;;
+      "卸载节点")     manage_remove_nodes || true; ui_pause ;;
+      "证书管理")     manage_tls ;;
+      "更新脚本")     update_rainbow || true; ui_pause ;;
+      "一键卸载")     uninstall_rainbow ;;
+      "退出")         exit 0 ;;
     esac
   done
 }
