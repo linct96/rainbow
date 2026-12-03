@@ -103,8 +103,10 @@ if ui_input '取消输入：' >/dev/null; then
 fi
 
 printf '==> 协议菜单按 key 排序\n'
+deploy_protocol_options > "$tmp/protocol-options"
 assert_eq $'anytls\nhysteria2\ntcp\ntuic\ntunnel-named\ntunnel-quick\nxhttp' \
-  "$(deploy_protocol_options | awk '{print $1}')" "无 ACME 证书时按 key 排序"
+  "$(awk '{print $1}' "$tmp/protocol-options")" "无 ACME 证书时按 key 排序"
+expect_absent "$tmp/protocol-options" '\[已搭建\]'
 
 printf '==> 首次引导、批量搭建与分享\n'
 PUBLIC_IPV4='198.51.100.10'
@@ -118,7 +120,8 @@ assert_eq '10' "$(nodes_read | jq length)" "部署十种当前协议"
 deploy_protocol_options > "$tmp/protocol-options"
 assert_eq $'anytls\nhysteria2\ntcp\ntuic\ntunnel-named\ntunnel-quick\nws\nxhttp\nxhttp-h2\nxhttp-h3' \
   "$(awk '{print $1}' "$tmp/protocol-options")" "有 ACME 证书时按 key 排序"
-assert_eq 10 "$(grep -c ' \[已搭建\]$' "$tmp/protocol-options")" "排序后保留已搭建标记"
+assert_eq 10 "$(grep -Fc '|  [已搭建] ' "$tmp/protocol-options")" "已搭建标记位于协议名前"
+expect_link "$tmp/protocol-options" '^anytls +\|  \[已搭建\] AnyTLS（轻量化直连）$'
 assert_eq '7' "$(jq '.inbounds | length' "$XRAY_CONFIG")" "Xray 入站"
 assert_eq '["anytls","hysteria2","tuic"]' "$(jq -c '[.inbounds[].type] | sort' "$SING_BOX_CONFIG")" "sing-box 入站"
 assert_eq '["h2","h3"]' "$(jq -c '[.inbounds[].streamSettings.tlsSettings.alpn[]?] | sort' "$XRAY_CONFIG")" "XHTTP TLS 使用对应 ALPN"

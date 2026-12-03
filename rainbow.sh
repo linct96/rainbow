@@ -1679,7 +1679,7 @@ generate_vless_enc() {
 # ==============================================================================
 
 show_all_nodes() {
-  ui_title "所有节点"
+  ui_title "查看节点"
   local nodes_json rows key node_json uri
   nodes_json=$(nodes_read)
   rows=$(
@@ -2135,14 +2135,15 @@ uninstall_rainbow() {
 # ==============================================================================
 
 deploy_protocol_options() {
-  local nodes_json line key tag
+  local nodes_json line key
   nodes_json=$(nodes_read)
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
     key=$(awk '{print $1}' <<<"$line")
-    tag=""
-    jq -e --arg k "$key" 'has($k)' <<<"$nodes_json" >/dev/null 2>&1 && tag=" [已搭建]"
-    printf '%s%s\n' "$line" "$tag"
+    if jq -e --arg k "$key" 'has($k)' <<<"$nodes_json" >/dev/null 2>&1; then
+      line=${line/"|  "/"|  [已搭建] "}
+    fi
+    printf '%s\n' "$line"
   done < <(
     printf '%s\n' \
       "tcp           |  $(node_type_title tcp)（推荐直连，免域名）" \
@@ -2661,7 +2662,7 @@ manage_node_prefix() {
           ui_pause
           continue
         fi
-        ui_info "节点前缀已更新为：${new_prefix}（查看所有节点时立即生效）"
+        ui_info "节点前缀已更新为：${new_prefix}（查看节点时立即生效）"
         ui_pause
         ;;
       "恢复默认主机名")
@@ -2758,7 +2759,7 @@ main_menu() {
     show_status_bar
     local action
     action=$(ui_choose "请选择操作：" \
-      "查看所有节点" \
+      "查看节点" \
       "搭建节点" \
       "编辑节点" \
       "卸载节点" \
@@ -2769,7 +2770,7 @@ main_menu() {
       "退出") || exit 0
 
     case "$action" in
-      "查看所有节点") show_all_nodes; ui_pause ;;
+      "查看节点")     show_all_nodes; ui_pause ;;
       "搭建节点")     deploy_nodes_interactive || true ;;
       "编辑节点")     manage_edit_node || true; ui_pause ;;
       "卸载节点")     manage_remove_nodes || true; ui_pause ;;
