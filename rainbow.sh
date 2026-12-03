@@ -1261,6 +1261,294 @@ show_all_nodes() {
   done <<<"$keys"
 }
 
+node_port_conflict() {
+  local self_key=$1 port=$2
+  nodes_read | jq -e --arg k "$self_key" --argjson p "$port" \
+    'to_entries | any(.key != $k and .value.port == $p)' >/dev/null 2>&1
+}
+
+manage_edit_node() {
+  ui_title "编辑节点"
+  local nodes_json keys key
+  nodes_json=$(nodes_read)
+  keys=$(jq -r 'keys[]' <<<"$nodes_json")
+  if [[ -z "$keys" ]]; then
+    gum style --faint "当前没有可编辑的节点。"
+    return 0
+  fi
+
+  local -a node_options=()
+  local title port chosen
+  while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    title=$(node_type_title "$key")
+    port=$(jq -r --arg k "$key" '.[$k].port' <<<"$nodes_json")
+    node_options+=("${key}  |  ${title} (端口 ${port})")
+  done <<<"$keys"
+  node_options+=("返回主菜单")
+
+  chosen=$(ui_choose "选择要编辑的节点：" "${node_options[@]}") || return 0
+  [[ "$chosen" == "返回主菜单" ]] && return 0
+  key=$(awk '{print $1}' <<<"$chosen")
+
+  local orig_json draft_json core type old_port
+  orig_json=$(jq -c --arg k "$key" '.[$k]' <<<"$nodes_json")
+  draft_json=$orig_json
+  core=$(jq -r '.core' <<<"$orig_json")
+  type=$(jq -r '.type' <<<"$orig_json")
+  old_port=$(jq -r '.port' <<<"$orig_json")
+
+  while true; do
+    ui_title "编辑节点 · $(node_type_title "$key")"
+    if [[ "$draft_json" != "$orig_json" ]]; then
+      gum style --foreground 214 "● 有未保存的修改（选择「保存并应用」生效）"
+      printf '\n'
+    fi
+
+    local address sni path warp preferred tls_mode enc warp_label enc_label pref_label
+    port=$(jq -r '.port' <<<"$draft_json")
+    address=$(jq -r '.address // ""' <<<"$draft_json")
+    sni=$(jq -r '.sni // ""' <<<"$draft_json")
+    path=$(jq -r '.path // ""' <<<"$draft_json")
+    warp=$(jq -r '.warp // false' <<<"$draft_json")
+    preferred=$(jq -r '.preferred_address // ""' <<<"$draft_json")
+    tls_mode=$(jq -r '.tls_mode // ""' <<<"$draft_json")
+    enc=$(jq -r '.encryption // "none"' <<<"$draft_json")
+
+    [[ "$warp" == "true" ]] && warp_label="开启" || warp_label="关闭"
+    [[ "$enc" != "none" ]] && enc_label="已启用" || enc_label="未启用"
+    pref_label=${preferred:-（默认域名）}
+
+    local -a items=()
+    case "$type" in
+      tcp)
+        items=(
+          "监听端口         : ${port}"
+          "连接地址         : ${address}"
+          "REALITY 伪装域名 : ${sni}"
+          "WARP 出站        : ${warp_label}"
+          "重置凭据 (UUID 与 REALITY 密钥)"
+        )
+        ;;
+      xhttp)
+        items=(
+          "监听端口         : ${port}"
+          "连接地址         : ${address}"
+          "REALITY 伪装域名 : ${sni}"
+          "XHTTP 路径       : ${path}"
+          "WARP 出站        : ${warp_label}"
+          "重置凭据 (UUID 与 REALITY 密钥)"
+        )
+        ;;
+      xhttp-h3)
+        items=(
+          "监听端口 (UDP)   : ${port}"
+          "TLS 域名         : ${sni}"
+          "连接地址         : ${address}"
+          "XHTTP 路径       : ${path}"
+          "WARP 出站        : ${warp_label}"
+          "重置凭据 (UUID)"
+        )
+        ;;
+      ws)
+        items=(
+          "CF HTTPS 端口    : ${port}"
+          "服务域名         : ${sni}"
+          "优选域名/IP      : ${pref_label}"
+          "WebSocket 路径   : ${path}"
+          "VLESS ENC        : ${enc_label}"
+          "WARP 出站        : ${warp_label}"
+          "重置凭据 (UUID)"
+        )
+        ;;
+      tunnel-quick)
+        items=(
+          "本地回源端口     : ${port}"
+          "优选域名/IP      : ${pref_label}"
+          "WebSocket 路径   : ${path}"
+          "VLESS ENC        : ${enc_label}"
+          "WARP 出站        : ${warp_label}"
+          "重置凭据 (UUID)"
+        )
+        ;;
+      tunnel-named)
+        items=(
+          "固定隧道域名     : ${sni}"
+          "优选域名/IP      : ${pref_label}"
+          "本地回源端口     : ${port}"
+          "WebSocket 路径   : ${path}"
+          "VLESS ENC        : ${enc_label}"
+          "WARP 出站        : ${warp_label}"
+          "重置凭据 (UUID)"
+        )
+        ;;
+      tuic|anytls|hysteria2)
+        items=(
+          "监听端口         : ${port}"
+          "连接地址         : ${address}"
+        )
+        [[ "$tls_mode" == "acme" ]] && items+=("TLS SNI          : ${sni}")
+        items+=(
+          "WARP 出站        : ${warp_label}"
+          "重置凭据"
+        )
+        ;;
+    esac
+    items+=("保存并应用" "放弃并返回")
+
+    local picked new_val
+    picked=$(ui_choose "选择要微调的项目（Esc 放弃修改）：" "${items[@]}") || return 0
+
+    case "$picked" in
+      "监听端口"*|"本地回源端口"*)
+        new_val=$(ui_input "新端口号：" "$port") || continue
+        if ! valid_port "$new_val"; then
+          ui_error "端口号必须在 1-65535 之间"
+          ui_pause
+          continue
+        fi
+        if node_port_conflict "$key" "$new_val"; then
+          ui_error "端口 ${new_val} 已被其他节点占用"
+          ui_pause
+          continue
+        fi
+        draft_json=$(jq -c --argjson p "$new_val" '.port = $p' <<<"$draft_json")
+        ;;
+
+      "CF HTTPS 端口"*)
+        new_val=$(ui_choose "选择 Cloudflare HTTPS 代理端口：" 443 2053 2083 2087 2096 8443) || continue
+        if node_port_conflict "$key" "$new_val"; then
+          ui_error "端口 ${new_val} 已被其他节点占用"
+          ui_pause
+          continue
+        fi
+        draft_json=$(jq -c --argjson p "$new_val" '.port = $p' <<<"$draft_json")
+        ;;
+
+      "连接地址"*)
+        new_val=$(ui_input "节点连接地址 (IP 或域名)：" "$address") || continue
+        [[ -n "$new_val" ]] || { ui_error "地址不能为空"; ui_pause; continue; }
+        draft_json=$(jq -c --arg a "$new_val" '.address = $a' <<<"$draft_json")
+        if [[ "$core" == "sing-box" && "$tls_mode" == "acme" ]] && has_valid_acme; then
+          local root_d
+          root_d=$(acme_domain)
+          if [[ "$new_val" == *."$root_d" && "${new_val%."$root_d"}" != *.* ]]; then
+            draft_json=$(jq -c --arg s "$new_val" '.sni = $s' <<<"$draft_json")
+          fi
+        fi
+        ;;
+
+      "优选域名/IP"*)
+        new_val=$(ui_input "优选域名/IP（留空还原默认域名）：" "$preferred" "可选") || continue
+        draft_json=$(jq -c --arg pref "$new_val" '
+          .preferred_address = $pref
+          | .address = (if $pref != "" then $pref else .sni end)
+        ' <<<"$draft_json")
+        ;;
+
+      "REALITY 伪装域名"*|"TLS 域名"*|"服务域名"*|"固定隧道域名"*|"TLS SNI"*)
+        new_val=$(ui_input "新域名：" "$sni") || continue
+        valid_domain "$new_val" || { ui_error "域名格式无效：$new_val"; ui_pause; continue; }
+        draft_json=$(jq -c --arg s "$new_val" '
+          . as $old
+          | .sni = $s
+          | if (.type == "ws" or .type == "tunnel-named") and (.preferred_address // "") == "" then
+              .address = $s
+            elif .type == "xhttp-h3" and $old.address == $old.sni then
+              .address = $s
+            else . end
+        ' <<<"$draft_json")
+        ;;
+
+      "XHTTP 路径"*|"WebSocket 路径"*)
+        new_val=$(ui_input "新路径：" "$path") || continue
+        [[ -n "$new_val" ]] || { ui_error "路径不能为空"; ui_pause; continue; }
+        [[ "$new_val" == /* ]] || new_val="/$new_val"
+        draft_json=$(jq -c --arg p "$new_val" '.path = $p' <<<"$draft_json")
+        ;;
+
+      "VLESS ENC"*)
+        if [[ "$enc" == "none" ]]; then
+          local dec_new enc_new
+          IFS=$'\t' read -r dec_new enc_new < <(generate_vless_enc) || {
+            ui_error "生成 VLESS ENC 密钥失败"
+            ui_pause
+            continue
+          }
+          draft_json=$(jq -c --arg d "$dec_new" --arg e "$enc_new" \
+            '.decryption = $d | .encryption = $e' <<<"$draft_json")
+        else
+          draft_json=$(jq -c '.decryption = "none" | .encryption = "none"' <<<"$draft_json")
+        fi
+        ;;
+
+      "WARP 出站"*)
+        draft_json=$(jq -c '.warp = (.warp | not)' <<<"$draft_json")
+        ;;
+
+      "重置凭据"*)
+        ui_confirm "确认重新生成该节点的凭据？（旧分享链接将失效）" false || continue
+        if [[ "$core" == "xray" ]]; then
+          local new_uuid
+          new_uuid=$("$XRAY_BIN" uuid)
+          draft_json=$(jq -c --arg u "$new_uuid" '.uuid = $u' <<<"$draft_json")
+          if [[ "$type" == "tcp" || "$type" == "xhttp" ]]; then
+            local keys priv_n pub_n sid_n
+            keys=$("$XRAY_BIN" x25519)
+            priv_n=$(awk -F ': *' 'tolower($1) ~ /^private/ {print $2; exit}' <<<"$keys")
+            pub_n=$(awk -F ': *' 'tolower($1) ~ /^(password|public)/ {print $2; exit}' <<<"$keys")
+            sid_n=$(random_hex 8)
+            draft_json=$(jq -c --arg pk "$priv_n" --arg pbk "$pub_n" --arg sid "$sid_n" \
+              '.private_key = $pk | .public_key = $pbk | .short_id = $sid' <<<"$draft_json")
+          fi
+        else
+          local new_pw new_sb_uuid=""
+          new_pw=$(random_hex 16)
+          draft_json=$(jq -c --arg pw "$new_pw" '.password = $pw' <<<"$draft_json")
+          if [[ "$type" == "tuic" ]]; then
+            new_sb_uuid=$("$SING_BOX_BIN" generate uuid)
+            draft_json=$(jq -c --arg u "$new_sb_uuid" '.uuid = $u' <<<"$draft_json")
+          fi
+        fi
+        ;;
+
+      "保存并应用")
+        if [[ "$draft_json" == "$orig_json" ]]; then
+          ui_info "未作任何修改。"
+          return 0
+        fi
+        if [[ $(jq -r '.warp' <<<"$draft_json") == "true" ]]; then
+          ensure_warp || { ui_pause; continue; }
+        fi
+        nodes_set "$key" "$draft_json"
+        if ! apply_core "$core"; then
+          nodes_set "$key" "$orig_json"
+          ui_error "应用失败，已恢复原节点配置。"
+          ui_pause
+          continue
+        fi
+
+        local new_port
+        new_port=$(jq -r '.port' <<<"$draft_json")
+        if [[ "$type" == "tunnel-quick" && "$new_port" != "$old_port" ]]; then
+          setup_quick_tunnel_service "$new_port" || return 1
+          draft_json=$(nodes_read | jq -c '.["tunnel-quick"]')
+        elif [[ "$type" == "tunnel-named" && "$new_port" != "$old_port" ]]; then
+          ui_warn "本地回源端口已变更，请同步更新 Cloudflare Published Application 为：http://127.0.0.1:${new_port}"
+        fi
+
+        ui_info "$(node_type_title "$key") 节点已更新并生效！"
+        printf '\n%s\n' "$(render_node_uri "$key" "$draft_json")"
+        return 0
+        ;;
+
+      "放弃并返回")
+        return 0
+        ;;
+    esac
+  done
+}
+
 manage_warp_switch() {
   ui_title "切换节点 WARP 出口"
   local nodes_json keys key
@@ -1721,6 +2009,7 @@ main_menu() {
       "查看所有节点" \
       "搭建 Xray 节点" \
       "搭建 sing-box 节点" \
+      "编辑节点" \
       "切换节点 WARP 出口" \
       "卸载节点" \
       "证书管理" \
@@ -1732,6 +2021,7 @@ main_menu() {
       "查看所有节点")       show_all_nodes; ui_pause ;;
       "搭建 Xray 节点")     menu_xray ;;
       "搭建 sing-box 节点") menu_sing_box ;;
+      "编辑节点")           manage_edit_node || true; ui_pause ;;
       "切换节点 WARP 出口") manage_warp_switch || true; ui_pause ;;
       "卸载节点")           manage_remove_nodes || true; ui_pause ;;
       "证书管理")           manage_tls ;;

@@ -150,6 +150,17 @@ assert_eq "fresh-demo-123.trycloudflare.com" \
 assert_eq "fresh-demo-123.trycloudflare.com" \
   "$(nodes_read | jq -r '.["tunnel-quick"].address')" "临时隧道默认地址刷新"
 
+# 验证节点端口冲突检测（编辑节点时排除自身、检测其他节点占用）
+if node_port_conflict tcp 20001; then
+  echo "节点自身当前端口不应判定为冲突" >&2; exit 1
+fi
+if ! node_port_conflict tcp 30001; then
+  echo "与其他节点重复的端口应判定为冲突" >&2; exit 1
+fi
+if node_port_conflict tcp 45678; then
+  echo "未使用端口不应判定为冲突" >&2; exit 1
+fi
+
 # 验证删除全部 WARP 节点后不再生成 WARP 出站
 nodes_delete '["xhttp","tunnel-quick","anytls"]'
 assert_eq "1" "$(render_xray_config | jq '.outbounds | length')" "无 WARP 时 Xray 仅保留 direct"
