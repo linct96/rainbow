@@ -7,7 +7,8 @@ set -Eeuo pipefail
 # 常量与路径
 # ==============================================================================
 
-readonly RAINBOW_URL="https://raw.githubusercontent.com/linct96/rainbow/main/rainbow.sh"
+readonly RAINBOW_REPO="linct96/rainbow"
+readonly RAINBOW_URL="https://raw.githubusercontent.com/${RAINBOW_REPO}/main/rainbow.sh"
 readonly GUM_VERSION="0.17.0"
 readonly RAINBOW_BIN="${RAINBOW_BIN:-/usr/local/bin/rb}"
 readonly RAINBOW_HOME="${RAINBOW_HOME:-/root/rainbow}"
@@ -1951,9 +1952,23 @@ onboarding_wizard() {
 
 update_rainbow() {
   ui_title "更新脚本"
-  local tmp
+  local tmp sha="" url version_label="main"
   tmp=$(mktemp)
-  if ! run_spin "正在下载最新脚本..." curl --retry 3 -fsSL "$RAINBOW_URL" -o "$tmp"; then
+
+  # 通过 GitHub Commits API 获取最新 commit SHA，避免 raw.githubusercontent.com 的 CDN 缓存
+  sha=$(curl --connect-timeout 5 -fsSL \
+    -H "Accept: application/vnd.github.sha" \
+    "https://api.github.com/repos/${RAINBOW_REPO}/commits/main" 2>/dev/null \
+    | tr -d '[:space:]' || true)
+  if [[ "$sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    url="https://raw.githubusercontent.com/${RAINBOW_REPO}/${sha}/rainbow.sh"
+    version_label="${sha:0:7}"
+  else
+    url="${RAINBOW_URL}?t=$(date +%s)"
+  fi
+
+  if ! run_spin "正在下载最新脚本 (${version_label})..." \
+      curl --retry 3 -fsSL -H "Cache-Control: no-cache" "$url" -o "$tmp"; then
     rm -f "$tmp"
     return 1
   fi
@@ -1964,13 +1979,13 @@ update_rainbow() {
   fi
   if [[ -f "$RAINBOW_BIN" ]] && cmp -s "$tmp" "$RAINBOW_BIN"; then
     rm -f "$tmp"
-    ui_info "当前已是最新版本，无需更新。"
+    ui_info "当前已是最新版本 (${version_label})，无需更新。"
     return 0
   fi
   install -d -m 0755 "$(dirname "$RAINBOW_BIN")"
   install -m 0755 "$tmp" "$RAINBOW_BIN"
   rm -f "$tmp"
-  ui_info "脚本已更新，正在重新启动..."
+  ui_info "脚本已更新至 ${version_label}，正在重新启动..."
   sleep 1
   exec "$RAINBOW_BIN"
 }
