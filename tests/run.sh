@@ -145,7 +145,7 @@ node_titles=$(
 )
 expected_titles=$(printf '%s\n' \
   'AnyTLS' 'Hysteria2' 'TUIC' 'VLESS TCP REALITY' \
-  'VLESS WS CF-CDN' 'VLESS WS 临时隧道' 'VLESS WS 固定隧道' \
+  'VLESS WS TLS' 'VLESS WS 临时隧道' 'VLESS WS 固定隧道' \
   'VLESS XHTTP H2' 'VLESS XHTTP H3' 'VLESS XHTTP REALITY')
 assert_eq "$expected_titles" "$node_titles" "所有节点应按显示标题排序"
 
@@ -749,7 +749,7 @@ nodes_write '{
   }
 }'
 printf '%s\n' \
-  "ws  |  VLESS WS CF-CDN" \
+  "ws  |  VLESS WS TLS" \
   "优选域名/IP      : （默认域名）" \
   "保存并应用" > "$MOCK_STATE/gum_choose_queue"
 printf '%s\n' \

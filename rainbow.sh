@@ -888,7 +888,7 @@ node_type_title() {
     xhttp)        printf 'VLESS XHTTP REALITY' ;;
     xhttp-h2)     printf 'VLESS XHTTP H2' ;;
     xhttp-h3)     printf 'VLESS XHTTP H3' ;;
-    ws)           printf 'VLESS WS CF-CDN' ;;
+    ws)           printf 'VLESS WS TLS' ;;
     tunnel-quick) printf 'VLESS WS 临时隧道' ;;
     tunnel-named) printf 'VLESS WS 固定隧道' ;;
     tuic)         printf 'TUIC' ;;
