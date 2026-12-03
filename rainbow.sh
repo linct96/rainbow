@@ -1030,10 +1030,50 @@ show_all_nodes() {
   done <<<"$keys"
 }
 
+node_proto() {
+  case "$1" in
+    xhttp-h3|tuic|hysteria2) printf 'udp\n' ;;
+    *) printf 'tcp\n' ;;
+  esac
+}
+
 node_port_conflict() {
   local self_key=$1 port=$2
   nodes_read | jq -e --arg k "$self_key" --argjson p "$port" \
     'to_entries | any(.key != $k and .value.port == $p)' >/dev/null 2>&1
+}
+
+port_occupied() {
+  local self_key=$1 port=$2 proto=${3:-tcp}
+  node_port_conflict "$self_key" "$port" && return 0
+  local own_port
+  own_port=$(nodes_read | jq -r --arg k "$self_key" '.[$k].port // empty')
+  [[ "$own_port" == "$port" ]] && return 1
+  local ss_flag="-tln"
+  [[ "$proto" == "udp" ]] && ss_flag="-uln"
+  ss "$ss_flag" 2>/dev/null | awk 'NR>1 {print $4}' | grep -qE ":${port}$"
+}
+
+choose_cf_https_port() {
+  local key=$1 p picked port
+  while true; do
+    local -a opts=()
+    for p in 443 2053 2083 2087 2096 8443; do
+      if port_occupied "$key" "$p" tcp; then
+        opts+=("${p}  (已被占用)")
+      else
+        opts+=("$p")
+      fi
+    done
+    picked=$(ui_choose "选择 Cloudflare HTTPS 代理端口：" "${opts[@]}") || return 1
+    port=$(awk '{print $1}' <<<"$picked")
+    if port_occupied "$key" "$port" tcp; then
+      ui_warn "端口 ${port} 已被占用，请更换其他端口"
+      continue
+    fi
+    printf '%s\n' "$port"
+    return 0
+  done
 }
 
 manage_edit_node() {
@@ -1176,8 +1216,8 @@ manage_edit_node() {
           ui_pause
           continue
         fi
-        if node_port_conflict "$key" "$new_val"; then
-          ui_error "端口 ${new_val} 已被其他节点占用"
+        if port_occupied "$key" "$new_val" "$(node_proto "$type")"; then
+          ui_error "端口 ${new_val} 已被其他节点或进程占用"
           ui_pause
           continue
         fi
@@ -1185,12 +1225,7 @@ manage_edit_node() {
         ;;
 
       "CF HTTPS 端口"*)
-        new_val=$(ui_choose "选择 Cloudflare HTTPS 代理端口：" 443 2053 2083 2087 2096 8443) || continue
-        if node_port_conflict "$key" "$new_val"; then
-          ui_error "端口 ${new_val} 已被其他节点占用"
-          ui_pause
-          continue
-        fi
+        new_val=$(choose_cf_https_port "$key") || continue
         draft_json=$(jq -c --argjson p "$new_val" '.port = $p' <<<"$draft_json")
         ;;
 
@@ -1541,7 +1576,7 @@ deploy_nodes_interactive() {
         valid_domain "$sni" || { ui_error "域名格式无效：$sni"; return 1; }
         preferred=$(ui_input "优选域名/IP（留空直接用 ${sni}）：" "" "可选") || return 0
         address=${preferred:-$sni}
-        port=$(ui_choose "选择 Cloudflare HTTPS 代理端口：" 443 2053 2083 2087 2096 8443) || return 0
+        port=$(choose_cf_https_port ws) || return 0
         path="/$(random_hex 6)"
         uuid=$("$XRAY_BIN" uuid)
         tips+=("WS CF-CDN：请在 Cloudflare 将 ${sni} 指向服务器 IP，开启小黄云，SSL/TLS 设为 Full (strict)。")

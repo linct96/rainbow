@@ -160,6 +160,9 @@ fi
 if node_port_conflict tcp 45678; then
   echo "未使用端口不应判定为冲突" >&2; exit 1
 fi
+assert_eq "tcp" "$(node_proto ws)" "WS 协议传输层为 tcp"
+assert_eq "udp" "$(node_proto xhttp-h3)" "XHTTP-H3 协议传输层为 udp"
+assert_eq "udp" "$(node_proto hysteria2)" "Hysteria2 协议传输层为 udp"
 
 # 验证删除全部 WARP 节点后不再生成 WARP 出站
 nodes_delete '["xhttp","tunnel-quick","anytls"]'
