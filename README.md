@@ -31,6 +31,10 @@ rb
 - **灵活管理**：支持节点属性编辑、Cloudflare CDN / 优选、VLESS ENC 与 WARP 出站
 - **隔离部署**：所有文件集中于 `/root/rainbow/`，支持主菜单一键彻底卸载
 
+### XHTTP H2 分享链接
+
+新建 XHTTP H2 与 WS 一样默认走 Cloudflare CDN。业务子域名默认使用节点前缀加 `-xhttp`（如 `jp-xhttp`），优选地址留空时使用业务域名及默认客户端端口 443。部署完成或查看节点时，同一个 H2 入站可导出三个入口：源站 IP 直连 H2（需探测到公网 IP 且 TCP 端口可直连）、CDN H2、CDN H3。两条 CDN 链接使用同一优选地址及端口，SNI、Host 和路径相同，Cloudflare 只需一条匹配该业务域名的回源端口规则。已有节点不会自动更名，可在「编辑节点」中修改服务域名。CDN H3 需要客户端、Cloudflare 和入口端口支持 QUIC，Cloudflare 仍通过 H2 回源，无需额外开放源站 UDP。编辑切回直连后只显示直连链接。
+
 ## 测试
 
 ```bash
