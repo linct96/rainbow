@@ -1765,7 +1765,7 @@ manage_edit_node() {
       printf '\n'
     fi
 
-    local address sni path preferred tls_mode enc client_port cf_cdn warp_label enc_label pref_label preferred_port
+    local address sni path preferred tls_mode enc client_port cf_cdn warp_label warp_ip_label enc_label pref_label preferred_port
     port=$(jq -r '.port' <<<"$draft_json")
     address=$(jq -r '.address // ""' <<<"$draft_json")
     sni=$(jq -r '.sni // ""' <<<"$draft_json")
@@ -1776,7 +1776,11 @@ manage_edit_node() {
     enc=$(jq -r '.encryption // "none"' <<<"$draft_json")
     cf_cdn=$(jq -r '.cf_cdn // false' <<<"$draft_json")
 
-    warp_label=$(node_egress_label "$draft_json")
+    IFS=$'\t' read -r warp_label warp_ip_label < <(jq -r '
+      [if .warp == true then "开启" else "关闭（直出）" end,
+       ((if .warp_ip_strategy == "prefer_ipv4" then "优先 IPv4"
+         elif .warp_ip_strategy == "prefer_ipv6" then "优先 IPv6"
+         else "默认" end) + if .warp == true then "" else "（未生效）" end)] | @tsv' <<<"$draft_json")
     [[ "$enc" != "none" ]] && enc_label="已启用" || enc_label="未启用"
     pref_label=${preferred:-${sni:-（等待隧道域名）}}
 
@@ -1787,7 +1791,6 @@ manage_edit_node() {
           "监听端口         : ${port}"
           "连接地址         : ${address}"
           "REALITY 伪装域名 : ${sni}"
-          "WARP 出站        : ${warp_label}"
           "重置凭据 (UUID 与 REALITY 密钥)"
         )
         ;;
@@ -1797,7 +1800,6 @@ manage_edit_node() {
           "连接地址         : ${address}"
           "REALITY 伪装域名 : ${sni}"
           "XHTTP 路径       : ${path}"
-          "WARP 出站        : ${warp_label}"
           "重置凭据 (UUID 与 REALITY 密钥)"
         )
         ;;
@@ -1811,7 +1813,6 @@ manage_edit_node() {
           )
           items+=(
             "XHTTP 路径       : ${path}"
-            "WARP 出站        : ${warp_label}"
             "重置凭据 (UUID)"
           )
         else
@@ -1819,7 +1820,6 @@ manage_edit_node() {
             "监听端口 (TCP)   : ${port}"
             "连接地址         : ${address}"
             "XHTTP 路径       : ${path}"
-            "WARP 出站        : ${warp_label}"
             "重置凭据 (UUID)"
           )
         fi
@@ -1830,7 +1830,6 @@ manage_edit_node() {
           "连接地址         : ${address}"
           "TLS 域名         : ${sni}"
           "XHTTP 路径       : ${path}"
-          "WARP 出站        : ${warp_label}"
           "重置凭据 (UUID)"
         )
         ;;
@@ -1846,7 +1845,6 @@ manage_edit_node() {
         items+=(
           "WebSocket 路径   : ${path}"
           "VLESS ENC        : ${enc_label}"
-          "WARP 出站        : ${warp_label}"
           "重置凭据 (UUID)"
         )
         ;;
@@ -1860,7 +1858,6 @@ manage_edit_node() {
         items+=(
           "WebSocket 路径   : ${path}"
           "VLESS ENC        : ${enc_label}"
-          "WARP 出站        : ${warp_label}"
           "重置凭据 (UUID)"
         )
         ;;
@@ -1870,13 +1867,14 @@ manage_edit_node() {
           "连接地址         : ${address}"
         )
         [[ "$tls_mode" == "acme" ]] && items+=("TLS SNI          : ${sni}")
-        items+=(
-          "WARP 出站        : ${warp_label}"
-          "重置凭据"
-        )
+        items+=("重置凭据")
         ;;
     esac
-    items+=("保存并应用" "放弃并返回")
+    items+=(
+      "WARP 出站        : ${warp_label}"
+      "WARP IP 优先级   : ${warp_ip_label}"
+      "保存并应用" "放弃并返回"
+    )
 
     local picked new_val
     picked=$(ui_choose "选择要微调的项目（Esc 放弃修改）：" "${items[@]}") || return 0
@@ -1957,13 +1955,20 @@ manage_edit_node() {
         ;;
 
       "WARP 出站"*)
-        new_val=$(ui_choose "选择 WARP 出站（优先模式按域名选择地址，不保证连接失败时回退）：" \
-          "关闭（直出）" "默认" "优先 IPv4" "优先 IPv6") || continue
+        new_val=$(ui_choose "选择是否启用 WARP 出站：" "开启" "关闭（直出）") || continue
         case "$new_val" in
-          "关闭（直出）") draft_json=$(jq -c '.warp = false | del(.warp_ip_strategy)' <<<"$draft_json") ;;
-          "默认") draft_json=$(jq -c '.warp = true | del(.warp_ip_strategy)' <<<"$draft_json") ;;
-          "优先 IPv4") draft_json=$(jq -c '.warp = true | .warp_ip_strategy = "prefer_ipv4"' <<<"$draft_json") ;;
-          "优先 IPv6") draft_json=$(jq -c '.warp = true | .warp_ip_strategy = "prefer_ipv6"' <<<"$draft_json") ;;
+          "开启") draft_json=$(jq -c '.warp = true' <<<"$draft_json") ;;
+          "关闭（直出）") draft_json=$(jq -c '.warp = false' <<<"$draft_json") ;;
+        esac
+        ;;
+
+      "WARP IP 优先级"*)
+        new_val=$(ui_choose "选择 IP 优先级（仅启用 WARP 时生效，按域名选择地址，不保证连接失败时回退）：" \
+          "默认" "优先 IPv4" "优先 IPv6") || continue
+        case "$new_val" in
+          "默认") draft_json=$(jq -c 'del(.warp_ip_strategy)' <<<"$draft_json") ;;
+          "优先 IPv4") draft_json=$(jq -c '.warp_ip_strategy = "prefer_ipv4"' <<<"$draft_json") ;;
+          "优先 IPv6") draft_json=$(jq -c '.warp_ip_strategy = "prefer_ipv6"' <<<"$draft_json") ;;
         esac
         ;;
 
@@ -1998,10 +2003,11 @@ manage_edit_node() {
           ui_info "未作任何修改。"
           return 0
         fi
-        if [[ "$core" == "xray" ]] &&
-          jq -en --argjson old "$orig_json" --argjson new "$draft_json" '
-            def server: del(.client_port, .preferred_address, .preferred_port);
-            ($old | server) == ($new | server)' >/dev/null; then
+        if jq -en --argjson old "$orig_json" --argjson new "$draft_json" '
+          def server:
+            (if .warp != true then del(.warp_ip_strategy) else . end)
+            | if .core == "xray" then del(.client_port, .preferred_address, .preferred_port) else . end;
+          ($old | server) == ($new | server)' >/dev/null; then
           nodes_set "$key" "$draft_json"
         else
           if [[ $(jq -r '.warp' <<<"$draft_json") == "true" ]]; then

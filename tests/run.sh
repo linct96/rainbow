@@ -320,9 +320,16 @@ expect_link "$tmp/deployed_enc" '^vless://[^@]+@ws\.edge\.example:2053\?[^#]*sni
 expect_link "$tmp/deployed_enc" '^vless://[^@]+@\[2001:db8::2\]:8443\?encryption=none&[^#]*sni=fresh\.trycloudflare\.com[^#]*host=fresh\.trycloudflare\.com.*#jp-TUNNEL-WARP$'
 expect_link "$tmp/deployed_enc" '^vless://[^@]+@named\.edge\.example:443\?[^#]*sni=jp-tunnel\.example\.com'
 
-printf '==> 节点级 WARP 地址优先策略\n'
+printf '==> 节点级 WARP 开关与 IP 优先级\n'
 for spec in 'tunnel-quick:IPv4' 'tunnel-named:IPv6' 'anytls:IPv4' 'hysteria2:IPv6'; do
-  printf '%s\n' "${spec%:*}" 'WARP 出站' "优先 ${spec#*:}" '保存并应用' > "$tmp/choose"
+  key=${spec%:*}
+  {
+    printf '%s\n' "$key" 'WARP IP 优先级' "优先 ${spec#*:}"
+    if [[ "$key" == anytls || "$key" == hysteria2 ]]; then
+      printf '%s\n' 'WARP 出站' '开启'
+    fi
+    printf '%s\n' '保存并应用'
+  } > "$tmp/choose"
   manage_edit_node </dev/null > "$tmp/warp_edit"
   expect_link "$tmp/warp_edit" '#jp-.*-WARP$'
 done
@@ -345,18 +352,31 @@ assert_eq '[[["rainbow-anytls"],"resolve","prefer_ipv4",null],[["rainbow-hysteri
   "sing-box 按节点按序匹配解析规则和共享 WARP"
 assert_eq 'direct' "$(jq -r '.route.final' "$SING_BOX_CONFIG")" "未开启 WARP 的节点仍默认直出"
 
-printf '%s\n' 'anytls' 'WARP 出站' '默认' '保存并应用' > "$tmp/choose"
+printf '%s\n' 'anytls' 'WARP IP 优先级' '默认' '保存并应用' > "$tmp/choose"
 manage_edit_node </dev/null >/dev/null
 assert_eq '[true,false]' "$(nodes_read | jq -c '.anytls | [.warp,has("warp_ip_strategy")]')" "切回默认不关闭 WARP"
 printf '%s\n' 'hysteria2' 'WARP 出站' '关闭（直出）' '保存并应用' > "$tmp/choose"
 manage_edit_node </dev/null >/dev/null
-assert_eq '[false,false]' "$(nodes_read | jq -c '.hysteria2 | [.warp,has("warp_ip_strategy")]')" "关闭 WARP 清除节点策略"
-assert_eq '["route"]' "$(jq -c '[.route.rules[].action]' "$SING_BOX_CONFIG")" "没有优先节点时不生成解析规则"
+assert_eq '[false,"prefer_ipv6"]' "$(nodes_read | jq -c '.hysteria2 | [.warp,.warp_ip_strategy]')" "关闭 WARP 保留节点策略"
+assert_eq '[["rainbow-anytls","rainbow-tuic"]]' "$(jq -c '[.route.rules[].inbound | sort]' "$SING_BOX_CONFIG")" "关闭 WARP 后节点直出且不生成解析规则"
+
+: > "$tmp/menu-options"
+before_restarts=$(<"$tmp/restarts")
+printf '%s\n' 'hysteria2' 'WARP IP 优先级' '优先 IPv4' '保存并应用' > "$tmp/choose"
+manage_edit_node </dev/null >/dev/null
+expect_link "$tmp/menu-options" '^WARP 出站 +: 关闭（直出）$'
+expect_link "$tmp/menu-options" '^WARP IP 优先级 +: 优先 IPv6（未生效）$'
+assert_eq '[false,"prefer_ipv4"]' "$(nodes_read | jq -c '.hysteria2 | [.warp,.warp_ip_strategy]')" "单独保存优先级不打开 WARP"
+assert_eq "$before_restarts" "$(<"$tmp/restarts")" "仅预设关闭节点的优先级不重启"
+printf '%s\n' 'hysteria2' 'WARP 出站' '开启' '保存并应用' > "$tmp/choose"
+manage_edit_node </dev/null >/dev/null
+assert_eq '[[["rainbow-hysteria2"],"prefer_ipv4"]]' \
+  "$(jq -c '[.route.rules[] | select(.action == "resolve") | [.inbound,.strategy]]' "$SING_BOX_CONFIG")" "重新开启 WARP 应用预设策略"
 
 old_ws=$(nodes_read | jq -c '.ws')
 old_xray=$(<"$XRAY_CONFIG")
 before_restarts=$(<"$tmp/restarts")
-printf '%s\n' 'ws' 'WARP 出站' '优先 IPv6' '保存并应用' '放弃并返回' > "$tmp/choose"
+printf '%s\n' 'ws' 'WARP IP 优先级' '优先 IPv6' '保存并应用' '放弃并返回' > "$tmp/choose"
 REJECT_CORE_CONFIG=1 manage_edit_node </dev/null > "$tmp/rejected_warp" 2>&1
 expect_link "$tmp/rejected_warp" '已恢复原节点配置'
 assert_eq "$old_ws" "$(nodes_read | jq -c '.ws')" "内核校验失败时保留节点原有策略"
