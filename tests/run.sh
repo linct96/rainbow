@@ -104,7 +104,10 @@ case "$1" in
   x25519) printf 'PrivateKey: test-key\nPassword: test-pub\n' ;;
   uuid|generate) printf '11111111-1111-4111-8111-111111111111\n' ;;
   vlessenc) printf '%s\n' '{' '  "decryption": "test-dec",' '  "encryption": "test/enc"' '}' ;;
-  run|check) jq -e '.inbounds | type == "array"' "${!#}" >/dev/null ;;
+  run|check)
+    [[ "${REJECT_CORE_CONFIG:-0}" != 1 ]] || exit 1
+    jq -e '.inbounds | type == "array"' "${!#}" >/dev/null
+    ;;
   *) exit 1 ;;
 esac
 EOF
@@ -316,6 +319,49 @@ assert_eq '["none","none"]' "$(nodes_read | jq -c '.["tunnel-quick"] | [.decrypt
 expect_link "$tmp/deployed_enc" '^vless://[^@]+@ws\.edge\.example:2053\?[^#]*sni=jp-ws\.example\.com[^#]*host=jp-ws\.example\.com'
 expect_link "$tmp/deployed_enc" '^vless://[^@]+@\[2001:db8::2\]:8443\?encryption=none&[^#]*sni=fresh\.trycloudflare\.com[^#]*host=fresh\.trycloudflare\.com.*#jp-TUNNEL-WARP$'
 expect_link "$tmp/deployed_enc" '^vless://[^@]+@named\.edge\.example:443\?[^#]*sni=jp-tunnel\.example\.com'
+
+printf '==> 节点级 WARP 地址优先策略\n'
+for spec in 'tunnel-quick:IPv4' 'tunnel-named:IPv6' 'anytls:IPv4' 'hysteria2:IPv6'; do
+  printf '%s\n' "${spec%:*}" 'WARP 出站' "优先 ${spec#*:}" '保存并应用' > "$tmp/choose"
+  manage_edit_node </dev/null > "$tmp/warp_edit"
+  expect_link "$tmp/warp_edit" '#jp-.*-WARP$'
+done
+assert_eq '["prefer_ipv4","prefer_ipv6","prefer_ipv4","prefer_ipv6"]' \
+  "$(nodes_read | jq -c '[.["tunnel-quick"], .["tunnel-named"], .anytls, .hysteria2] | map(.warp_ip_strategy)')" \
+  "按节点保存优先策略"
+assert_eq '["ForceIPv4v6","ForceIPv6v4"]' \
+  "$(jq -c '[.outbounds[] | select(.protocol == "loopback" and .settings.inboundTag == "rainbow-warp-resolved").targetStrategy]' "$XRAY_CONFIG")" \
+  "Xray 两套优先策略复用同一个 WireGuard 出站，保留逐包目标"
+assert_eq '["rainbow-warp"]' \
+  "$(jq -c '[.outbounds[] | select(.protocol == "wireguard").tag]' "$XRAY_CONFIG")" \
+  "Xray 没有复制隧道"
+assert_eq '[["rainbow-tunnel-quick"],["rainbow-tunnel-named"],["rainbow-tunnel-named","rainbow-tunnel-quick","rainbow-warp-resolved","rainbow-ws"]]' \
+  "$(jq -c '[.routing.rules[].inboundTag | sort]' "$XRAY_CONFIG")" "Xray 先匹配指定节点，解析后的流量走共享 WARP"
+assert_eq '["rainbow-tunnel-named","rainbow-tunnel-quick"]' \
+  "$(jq -c '[.inbounds[] | select(.sniffing.routeOnly == true).tag] | sort' "$XRAY_CONFIG")" "仅优先模式保留原始 IP 目标"
+assert_eq '["rainbow-warp"]' "$(jq -c '[.endpoints[].tag]' "$SING_BOX_CONFIG")" "sing-box 没有复制隧道"
+assert_eq '[[["rainbow-anytls"],"resolve","prefer_ipv4",null],[["rainbow-hysteria2"],"resolve","prefer_ipv6",null],[["rainbow-anytls","rainbow-hysteria2","rainbow-tuic"],"route",null,"rainbow-warp"]]' \
+  "$(jq -c '[.route.rules[] | [(.inbound | sort),.action,.strategy,.outbound]]' "$SING_BOX_CONFIG")" \
+  "sing-box 按节点按序匹配解析规则和共享 WARP"
+assert_eq 'direct' "$(jq -r '.route.final' "$SING_BOX_CONFIG")" "未开启 WARP 的节点仍默认直出"
+
+printf '%s\n' 'anytls' 'WARP 出站' '默认' '保存并应用' > "$tmp/choose"
+manage_edit_node </dev/null >/dev/null
+assert_eq '[true,false]' "$(nodes_read | jq -c '.anytls | [.warp,has("warp_ip_strategy")]')" "切回默认不关闭 WARP"
+printf '%s\n' 'hysteria2' 'WARP 出站' '关闭（直出）' '保存并应用' > "$tmp/choose"
+manage_edit_node </dev/null >/dev/null
+assert_eq '[false,false]' "$(nodes_read | jq -c '.hysteria2 | [.warp,has("warp_ip_strategy")]')" "关闭 WARP 清除节点策略"
+assert_eq '["route"]' "$(jq -c '[.route.rules[].action]' "$SING_BOX_CONFIG")" "没有优先节点时不生成解析规则"
+
+old_ws=$(nodes_read | jq -c '.ws')
+old_xray=$(<"$XRAY_CONFIG")
+before_restarts=$(<"$tmp/restarts")
+printf '%s\n' 'ws' 'WARP 出站' '优先 IPv6' '保存并应用' '放弃并返回' > "$tmp/choose"
+REJECT_CORE_CONFIG=1 manage_edit_node </dev/null > "$tmp/rejected_warp" 2>&1
+expect_link "$tmp/rejected_warp" '已恢复原节点配置'
+assert_eq "$old_ws" "$(nodes_read | jq -c '.ws')" "内核校验失败时保留节点原有策略"
+assert_eq "$old_xray" "$(<"$XRAY_CONFIG")" "内核校验失败时不替换现有配置"
+assert_eq "$before_restarts" "$(<"$tmp/restarts")" "内核校验失败时不重启"
 
 printf '==> 编辑两种隧道的优选端口，清空优选后走隧道域名 443\n'
 before_restarts=$(<"$tmp/restarts")
