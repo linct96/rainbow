@@ -28,7 +28,7 @@ rb
 - **交互式操作**：基于 `gum` 的 TUI 菜单，首次运行提供快速引导
 - **按需安装**：仅在需要时下载 `xray`、`sing-box`、`wgcf`、`lego`、`cloudflared`
 - **证书自动化**：内置 Cloudflare DNS-01 ACME 泛域名证书申请与自动续期
-- **灵活管理**：支持节点属性编辑、Cloudflare CDN / 优选、VLESS ENC 与 WARP 出站
+- **灵活管理**：支持节点属性编辑、Cloudflare CDN / 优选与 VLESS ENC。节点的 WARP 开关和出站 IP 优先级可独立设置，直出和 WARP 均支持默认 / 优先 IPv4 / 优先 IPv6
 - **隔离部署**：所有文件集中于 `/root/rainbow/`，支持主菜单一键彻底卸载
 
 ## 测试

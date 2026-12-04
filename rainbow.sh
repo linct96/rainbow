@@ -1009,31 +1009,39 @@ render_xray_config() {
         ),
         # 优先策略只处理传入的域名，不把字面 IP 替换成嗅探到的域名。
         sniffing: ({enabled: true, destOverride: ["http", "tls", "quic"]}
-          + if $n.warp == true and ($n.warp_ip_strategy | . == "prefer_ipv4" or . == "prefer_ipv6")
+          + if ($n.warp_ip_strategy | . == "prefer_ipv4" or . == "prefer_ipv6")
             then {routeOnly: true} else {} end)
       };
 
     ($nodes | to_entries | map(select(.value.core == "xray"))) as $items |
     ($items | map(select(.value.warp == true))) as $warp_nodes |
-    (["prefer_ipv4", "prefer_ipv6"] | map(. as $strategy | {
-      tag: ("rainbow-warp-" + $strategy),
-      inbounds: ($warp_nodes | map(select(.value.warp_ip_strategy == $strategy) | "rainbow-" + .key)),
-      targetStrategy: (if $strategy == "prefer_ipv4" then "ForceIPv4v6" else "ForceIPv6v4" end)
-    }) | map(select(.inbounds | length > 0))) as $preferred |
+    (["warp", "direct"] | map(. as $egress |
+      ["prefer_ipv4", "prefer_ipv6"][] as $strategy | {
+        tag: ("rainbow-" + $egress + "-" + $strategy),
+        warp: ($egress == "warp"),
+        inbounds: ($items | map(select(.value.warp_ip_strategy == $strategy
+          and ((.value.warp == true) == ($egress == "warp"))) | "rainbow-" + .key)),
+        targetStrategy: (if $strategy == "prefer_ipv4" then "ForceIPv4v6" else "ForceIPv6v4" end)
+      }) | map(select(.inbounds | length > 0))) as $preferred |
+    ($preferred | map({type: "field", inboundTag: .inbounds, outboundTag: .tag})) as $preferred_rules |
+    ($preferred_rules + if ($warp_nodes | length) > 0 then
+      [{type: "field", outboundTag: "rainbow-warp", inboundTag:
+        (($warp_nodes | map("rainbow-" + .key)) + if any($preferred[]; .warp)
+          then ["rainbow-warp-resolved"] else [] end)}]
+      else [] end) as $rules |
     {
       log: {loglevel: "warning"},
       inbounds: ($items | map(make_inbound(.key; .value))),
-      outbounds: ([{protocol: "freedom", tag: "direct"}] + if $warp == null then [] else
-        [$warp] + ($preferred | map({
+      outbounds: ([{protocol: "freedom", tag: "direct"}] + (if $warp == null then [] else [$warp] end)
+        + ($preferred | map({tag: .tag, targetStrategy: .targetStrategy} + if .warp then
           # loopback 保留 XUDP 数据报的逐包目标，再交给共享 WireGuard。
-          protocol: "loopback", tag: .tag, targetStrategy: .targetStrategy,
-          settings: {inboundTag: "rainbow-warp-resolved"}
-        })) end)
-    } + if ($warp_nodes | length) > 0 then {
-      routing: {rules: (($preferred | map({type: "field", inboundTag: .inbounds, outboundTag: .tag})) +
-        [{type: "field", outboundTag: "rainbow-warp", inboundTag:
-          (($warp_nodes | map("rainbow-" + .key)) + if ($preferred | length) > 0 then ["rainbow-warp-resolved"] else [] end)}])}
-    } else {} end
+          {protocol: "loopback", settings: {inboundTag: "rainbow-warp-resolved"}}
+        else
+          # Freedom 的逐包解析策略在不同内核版本中分别从 settings 和 sockopt 读取。
+          {protocol: "freedom", settings: {targetStrategy: .targetStrategy},
+           streamSettings: {sockopt: {domainStrategy: .targetStrategy}}}
+        end)))
+    } + if ($rules | length) > 0 then {routing: {rules: $rules}} else {} end
   '
 }
 
@@ -1099,21 +1107,18 @@ render_sing_box_config() {
     ($nodes | to_entries | map(select(.value.core == "sing-box"))) as $items |
     ($items | map(select(.value.warp == true))) as $warp_nodes |
     (["prefer_ipv4", "prefer_ipv6"] | map(. as $strategy | {
-      inbound: ($warp_nodes | map(select(.value.warp_ip_strategy == $strategy) | "rainbow-" + .key)),
+      inbound: ($items | map(select(.value.warp_ip_strategy == $strategy) | "rainbow-" + .key)),
       action: "resolve", strategy: $strategy
     }) | map(select(.inbound | length > 0))) as $resolve_rules |
+    ($resolve_rules + if ($warp_nodes | length) > 0 then
+      [{inbound: ($warp_nodes | map("rainbow-" + .key)), action: "route", outbound: "rainbow-warp"}]
+      else [] end) as $rules |
     {
       log: {level: "info"},
       inbounds: ($items | map(make_inbound(.key; .value))),
-      outbounds: [{type: "direct", tag: "direct"}]
-    }
-    + if $warp != null then {endpoints: [$warp]} else {} end
-    + if ($warp_nodes | length) > 0 then {
-        route: {
-          rules: ($resolve_rules + [{inbound: ($warp_nodes | map("rainbow-" + .key)), action: "route", outbound: "rainbow-warp"}]),
-          final: "direct"
-        }
-      } else {route: {final: "direct"}} end
+      outbounds: [{type: "direct", tag: "direct"}],
+      route: ({final: "direct"} + if ($rules | length) > 0 then {rules: $rules} else {} end)
+    } + if $warp != null then {endpoints: [$warp]} else {} end
   '
 }
 
@@ -1211,10 +1216,10 @@ origin_ip_hint() {
 
 node_egress_label() {
   jq -r '
-    if .warp != true then "直出"
-    elif .warp_ip_strategy == "prefer_ipv4" then "WARP 优先 IPv4"
-    elif .warp_ip_strategy == "prefer_ipv6" then "WARP 优先 IPv6"
-    else "WARP 默认" end' <<<"$1"
+    (if .warp == true then "WARP" else "直出" end) +
+    (if .warp_ip_strategy == "prefer_ipv4" then " · 优先 IPv4"
+     elif .warp_ip_strategy == "prefer_ipv6" then " · 优先 IPv6"
+     else "" end)' <<<"$1"
 }
 
 node_summary_line() {
@@ -1734,6 +1739,7 @@ manage_edit_node() {
   keys=$(jq -r 'keys[]' <<<"$nodes_json")
   if [[ -z "$keys" ]]; then
     gum style --faint "当前没有可编辑的节点。"
+    ui_pause
     return 0
   fi
 
@@ -1765,7 +1771,7 @@ manage_edit_node() {
       printf '\n'
     fi
 
-    local address sni path preferred tls_mode enc client_port cf_cdn warp_label warp_ip_label enc_label pref_label preferred_port
+    local address sni path preferred tls_mode enc client_port cf_cdn warp_label ip_label enc_label pref_label preferred_port
     port=$(jq -r '.port' <<<"$draft_json")
     address=$(jq -r '.address // ""' <<<"$draft_json")
     sni=$(jq -r '.sni // ""' <<<"$draft_json")
@@ -1776,11 +1782,11 @@ manage_edit_node() {
     enc=$(jq -r '.encryption // "none"' <<<"$draft_json")
     cf_cdn=$(jq -r '.cf_cdn // false' <<<"$draft_json")
 
-    IFS=$'\t' read -r warp_label warp_ip_label < <(jq -r '
+    IFS=$'\t' read -r warp_label ip_label < <(jq -r '
       [if .warp == true then "开启" else "关闭（直出）" end,
-       ((if .warp_ip_strategy == "prefer_ipv4" then "优先 IPv4"
-         elif .warp_ip_strategy == "prefer_ipv6" then "优先 IPv6"
-         else "默认" end) + if .warp == true then "" else "（未生效）" end)] | @tsv' <<<"$draft_json")
+       if .warp_ip_strategy == "prefer_ipv4" then "优先 IPv4"
+       elif .warp_ip_strategy == "prefer_ipv6" then "优先 IPv6"
+       else "默认" end] | @tsv' <<<"$draft_json")
     [[ "$enc" != "none" ]] && enc_label="已启用" || enc_label="未启用"
     pref_label=${preferred:-${sni:-（等待隧道域名）}}
 
@@ -1872,7 +1878,7 @@ manage_edit_node() {
     esac
     items+=(
       "WARP 出站        : ${warp_label}"
-      "WARP IP 优先级   : ${warp_ip_label}"
+      "出站 IP 优先级   : ${ip_label}"
       "保存并应用" "放弃并返回"
     )
 
@@ -1962,8 +1968,8 @@ manage_edit_node() {
         esac
         ;;
 
-      "WARP IP 优先级"*)
-        new_val=$(ui_choose "选择 IP 优先级（仅启用 WARP 时生效，按域名选择地址，不保证连接失败时回退）：" \
+      "出站 IP 优先级"*)
+        new_val=$(ui_choose "选择出站 IP 优先级（只影响域名的地址选择，不保证连接失败时回退）：" \
           "默认" "优先 IPv4" "优先 IPv6") || continue
         case "$new_val" in
           "默认") draft_json=$(jq -c 'del(.warp_ip_strategy)' <<<"$draft_json") ;;
@@ -2001,13 +2007,13 @@ manage_edit_node() {
       "保存并应用")
         if [[ "$draft_json" == "$orig_json" ]]; then
           ui_info "未作任何修改。"
+          ui_pause
           return 0
         fi
-        if jq -en --argjson old "$orig_json" --argjson new "$draft_json" '
-          def server:
-            (if .warp != true then del(.warp_ip_strategy) else . end)
-            | if .core == "xray" then del(.client_port, .preferred_address, .preferred_port) else . end;
-          ($old | server) == ($new | server)' >/dev/null; then
+        if [[ "$core" == "xray" ]] &&
+          jq -en --argjson old "$orig_json" --argjson new "$draft_json" '
+            def server: del(.client_port, .preferred_address, .preferred_port);
+            ($old | server) == ($new | server)' >/dev/null; then
           nodes_set "$key" "$draft_json"
         else
           if [[ $(jq -r '.warp' <<<"$draft_json") == "true" ]]; then
@@ -2034,6 +2040,7 @@ manage_edit_node() {
           gum style --foreground 214 --bold "后续配置提醒："
           printf '%s\n' "$edit_tips"
         fi
+        ui_pause
         return 0
         ;;
 
@@ -2781,7 +2788,7 @@ main_menu() {
     case "$action" in
       "查看节点")     show_all_nodes; ui_pause ;;
       "搭建节点")     deploy_nodes_interactive || true ;;
-      "编辑节点")     manage_edit_node || true; ui_pause ;;
+      "编辑节点")     manage_edit_node || true ;;
       "卸载节点")     manage_remove_nodes || true; ui_pause ;;
       "证书管理")     manage_tls ;;
       "节点前缀")     manage_node_prefix ;;
