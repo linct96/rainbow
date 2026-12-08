@@ -255,6 +255,20 @@ expect_link "$tmp/links" '^vless://[^@]+@jp-ws\.example\.com:443\?.*#jp-WS$'
 expect_link "$tmp/links" '^vless://[^@]+@jp-tunnel\.example\.com:443\?.*#jp-TUNNEL$'
 expect_link "$tmp/links" '^vless://[^@]+@fresh\.trycloudflare\.com:443\?.*#jp-TUNNEL$'
 
+printf '==> 编辑菜单的重置凭据紧挨保存和放弃\n'
+for key in raw tunnel-named tuic; do
+  case "$key" in
+    raw) reset_label='重置凭据 (UUID 与 REALITY 密钥)' ;;
+    tunnel-named) reset_label='重置凭据 (UUID)' ;;
+    tuic) reset_label='重置凭据' ;;
+  esac
+  : > "$tmp/menu-options"
+  printf '%s\n' "$key" '放弃并返回' > "$tmp/choose"
+  manage_edit_node </dev/null >/dev/null
+  assert_eq "$reset_label"$'\n保存并应用\n放弃并返回' \
+    "$(tail -n 3 "$tmp/menu-options")" "$key 编辑菜单末尾顺序"
+done
+
 printf '==> 节点摘要统一显示源站监听端口\n'
 summary_nodes=$(nodes_read)
 for key in xhttp-tls ws tunnel-quick tunnel-named tuic; do

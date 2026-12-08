@@ -2036,22 +2036,13 @@ manage_edit_node() {
 
     local -a items=()
     case "$type" in
-      raw)
+      raw|xhttp)
         items=(
           "监听端口         : ${port}"
           "连接地址         : ${address}"
           "REALITY 伪装域名 : ${sni}"
-          "重置凭据 (UUID 与 REALITY 密钥)"
         )
-        ;;
-      xhttp)
-        items=(
-          "监听端口         : ${port}"
-          "连接地址         : ${address}"
-          "REALITY 伪装域名 : ${sni}"
-          "XHTTP 路径       : ${path}"
-          "重置凭据 (UUID 与 REALITY 密钥)"
-        )
+        [[ "$type" == "xhttp" ]] && items+=("XHTTP 路径       : ${path}")
         ;;
       xhttp-tls)
         if [[ "$cf_cdn" == "true" ]]; then
@@ -2060,17 +2051,13 @@ manage_edit_node() {
             "监听端口 (源站)  : ${port}"
             "服务域名         : ${pref_label}"
             "服务端口         : ${client_port}"
-          )
-          items+=(
             "XHTTP 路径       : ${path}"
-            "重置凭据 (UUID)"
           )
         else
           items=(
             "监听端口 (TCP)   : ${port}"
             "连接地址         : ${address}"
             "XHTTP 路径       : ${path}"
-            "重置凭据 (UUID)"
           )
         fi
         ;;
@@ -2080,7 +2067,6 @@ manage_edit_node() {
           "连接地址         : ${address}"
           "TLS 域名         : ${sni}"
           "XHTTP 路径       : ${path}"
-          "重置凭据 (UUID)"
         )
         ;;
       ws)
@@ -2095,7 +2081,6 @@ manage_edit_node() {
         items+=(
           "WebSocket 路径   : ${path}"
           "VLESS ENC        : ${enc_label}"
-          "重置凭据 (UUID)"
         )
         ;;
       tunnel-quick|tunnel-named)
@@ -2108,7 +2093,6 @@ manage_edit_node() {
         items+=(
           "WebSocket 路径   : ${path}"
           "VLESS ENC        : ${enc_label}"
-          "重置凭据 (UUID)"
         )
         [[ "$type" == "tunnel-named" ]] && items+=("修改 Cloudflare Tunnel Token")
         ;;
@@ -2118,13 +2102,19 @@ manage_edit_node() {
           "连接地址         : ${address}"
         )
         [[ "$tls_mode" == "acme" ]] && items+=("TLS SNI          : ${sni}")
-        items+=("重置凭据")
         ;;
     esac
+
+    local reset_label="重置凭据"
+    if [[ "$type" == "raw" || "$type" == "xhttp" ]]; then
+      reset_label+=" (UUID 与 REALITY 密钥)"
+    elif [[ "$core" == "xray" ]]; then
+      reset_label+=" (UUID)"
+    fi
     items+=(
       "WARP 出站        : ${warp_label}"
       "出站 IP 优先级   : ${ip_label}"
-      "保存并应用" "放弃并返回"
+      "$reset_label" "保存并应用" "放弃并返回"
     )
 
     local picked new_val
