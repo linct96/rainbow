@@ -154,8 +154,8 @@ random_port() {
   used=$(jq -r '.[].port // empty' <<<"$nodes_json" 2>/dev/null || true)
   for _ in $(seq 1 40); do
     port=$(( (RANDOM % 40000) + 20000 ))
-    if ! printf '%s\n' "$used" | grep -qx "$port" \
-      && ! ss -tuln 2>/dev/null | grep -qE "[:.]${port}[[:space:]]"; then
+    if ! grep -qx "$port" <<<"$used" \
+      && ! ss -tuln 2>/dev/null | grep -E "[:.]${port}[[:space:]]" >/dev/null; then
       printf '%s\n' "$port"
       return 0
     fi
@@ -414,11 +414,11 @@ ensure_base_deps() {
 
 ensure_gum() {
   # gum v2.0.x 存在多选空格键失效的上游回归 (charmbracelet/gum#1143)，固定安装 v0.17.0 保证空格切换生效
-  if [[ -x "$BIN_DIR/gum" ]] && "$BIN_DIR/gum" --version 2>/dev/null | grep -q "v${GUM_VERSION}"; then
+  if [[ -x "$BIN_DIR/gum" ]] && "$BIN_DIR/gum" --version 2>/dev/null | grep "v${GUM_VERSION}" >/dev/null; then
     return 0
   fi
   if [[ ! -x "$BIN_DIR/gum" ]] && command -v gum >/dev/null 2>&1 \
-    && ! gum --version 2>/dev/null | grep -qE "v2\.0\."; then
+    && ! gum --version 2>/dev/null | grep -E "v2\.0\." >/dev/null; then
     return 0
   fi
   local arch gum_arch url tmp bin
@@ -608,8 +608,8 @@ load_warp_vars() {
   WARP_LEGACY_DOMAIN_STRATEGY=""
   WARP_MTU=1280
 
-  ip -4 route show default 2>/dev/null | grep -q . && has_v4=1
-  ip -6 route show default 2>/dev/null | grep -q . && has_v6=1
+  ip -4 route show default 2>/dev/null | grep . >/dev/null && has_v4=1
+  ip -6 route show default 2>/dev/null | grep . >/dev/null && has_v6=1
 
   if (( has_v4 )); then
     (( ! has_v6 )) && WARP_LEGACY_DOMAIN_STRATEGY="ForceIPv4"
@@ -1778,7 +1778,7 @@ port_occupied() {
   [[ "$own_port" == "$port" ]] && return 1
   local ss_flag="-tln"
   [[ "$proto" == "udp" ]] && ss_flag="-uln"
-  ss "$ss_flag" 2>/dev/null | awk 'NR>1 {print $4}' | grep -qE ":${port}$"
+  ss "$ss_flag" 2>/dev/null | awk 'NR>1 {print $4}' | grep -E ":${port}$" >/dev/null
 }
 
 manage_edit_node() {
