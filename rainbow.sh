@@ -1625,6 +1625,55 @@ EOF
   run_spin "正在启动 Cloudflare 固定隧道..." systemctl restart "$CF_NAMED_SERVICE"
 }
 
+restart_named_tunnel_and_wait() {
+  local invocation attempt
+  run_spin "正在重启 Cloudflare 固定隧道..." systemctl restart "$CF_NAMED_SERVICE" || return 1
+
+  ui_info "正在等待 Cloudflare 隧道连接..."
+  for ((attempt=0; attempt<20; attempt++)); do
+    # Type=simple 的重启成功不代表已连上；只看本次服务实例的日志。
+    invocation=$(systemctl show --property=InvocationID --value "$CF_NAMED_SERVICE") || return 1
+    if [[ -n "$invocation" ]] && systemctl is-active --quiet "$CF_NAMED_SERVICE" &&
+      journalctl --quiet --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$invocation" |
+        grep -F 'Registered tunnel connection' >/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+update_named_tunnel_token() {
+  local token=$1 tmp_dir
+  if [[ ! -f "$CF_NAMED_TOKEN" ]] || ! tmp_dir=$(mktemp -d "$CF_HOME/.token.XXXXXX"); then
+    ui_error "无法备份原隧道 Token，未作修改。"
+    return 1
+  fi
+  if ! install -m 0600 "$CF_NAMED_TOKEN" "$tmp_dir/old" ||
+     ! (umask 077; printf '%s\n' "$token" > "$tmp_dir/new") ||
+     ! mv -f "$tmp_dir/new" "$CF_NAMED_TOKEN"; then
+    rm -rf "$tmp_dir"
+    ui_error "写入隧道 Token 失败，未作修改。"
+    return 1
+  fi
+
+  if restart_named_tunnel_and_wait; then
+    rm -rf "$tmp_dir"
+    return 0
+  fi
+
+  if ! mv -f "$tmp_dir/old" "$CF_NAMED_TOKEN"; then
+    ui_error "恢复原 Token 失败，备份保留在：$tmp_dir/old"
+    return 1
+  fi
+  rm -rf "$tmp_dir"
+  ui_error "新 Token 未能连通，已恢复原 Token。"
+  if ! restart_named_tunnel_and_wait; then
+    ui_warn "旧 Token 也未能连通，请检查：journalctl -u $CF_NAMED_SERVICE -n 30"
+  fi
+  return 1
+}
+
 # ==============================================================================
 # 节点通用辅助
 # ==============================================================================
@@ -1866,6 +1915,7 @@ manage_edit_node() {
           "VLESS ENC        : ${enc_label}"
           "重置凭据 (UUID)"
         )
+        [[ "$type" == "tunnel-named" ]] && items+=("修改 Cloudflare Tunnel Token")
         ;;
       tuic|anytls|hysteria2)
         items=(
@@ -2002,6 +2052,25 @@ manage_edit_node() {
             draft_json=$(jq -c --arg u "$new_sb_uuid" '.uuid = $u' <<<"$draft_json")
           fi
         fi
+        ;;
+
+      "修改 Cloudflare Tunnel Token")
+        [[ "$type" == "tunnel-named" ]] || continue
+        local new_token
+        new_token=$(ui_input --password "同一条固定隧道的新 Cloudflare Tunnel Token：") || continue
+        if [[ -z "$new_token" ]]; then
+          ui_error "Token 不能为空"
+        elif ui_confirm "确认立即更换 Token 并重连隧道？（连接会短暂中断；其他编辑不会保存）" false; then
+          if update_named_tunnel_token "$new_token"; then
+            ui_info "Cloudflare Tunnel Token 已更新，节点已重新连接。"
+            printf '\n%s\n' "$(render_node_links "$key" "$orig_json")"
+          fi
+        else
+          unset new_token
+          continue
+        fi
+        unset new_token
+        ui_pause
         ;;
 
       "保存并应用")

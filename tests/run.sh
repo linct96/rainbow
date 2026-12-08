@@ -70,6 +70,7 @@ gum() {
     confirm)
       case "${!#}" in
         '是否现在申请 Cloudflare ACME 证书？'|'确认删除选中的节点？'|'确认覆盖重建？') return 0 ;;
+        '确认立即更换 Token 并重连隧道？'*) [[ "${CONFIRM_TUNNEL_TOKEN:-1}" == 1 ]] ;;
         *"是否走 Cloudflare CDN"*) printf "unexpected CDN prompt\n" >> "$tmp/prompt-order"; return 1 ;;
         '是否让本次所选节点默认走 WARP 出站？')
           printf 'warp\n' >> "$tmp/prompt-order"
@@ -116,9 +117,19 @@ ensure_sing_box() { mkdir -p "$SING_BOX_HOME" && install -m 0755 "$tmp/core" "$S
 ensure_cloudflared() { mkdir -p "$CF_HOME"; }
 systemctl() {
   [[ "$1" != "restart" ]] || printf '%s\n' "$2" >> "$tmp/restarts"
-  if [[ "$*" == "restart $CF_QUICK_SERVICE" ]]; then
-    printf 'INF |  https://fresh.trycloudflare.com  |\n' > "$CF_QUICK_LOG"
-    quick_tunnel_refresh
+  case "$*" in
+    "restart $CF_QUICK_SERVICE")
+      printf 'INF |  https://fresh.trycloudflare.com  |\n' > "$CF_QUICK_LOG"
+      quick_tunnel_refresh
+      ;;
+    "restart $CF_NAMED_SERVICE") cp "$CF_NAMED_TOKEN" "$tmp/running-token" ;;
+    "show --property=InvocationID --value $CF_NAMED_SERVICE") printf 'named-invocation\n' ;;
+  esac
+}
+journalctl() {
+  [[ "${!#}" == "_SYSTEMD_INVOCATION_ID=named-invocation" ]] || return 1
+  if [[ "$(<"$tmp/running-token")" != "rejected-test-token" ]]; then
+    printf 'INF Registered tunnel connection\n'
   fi
 }
 
@@ -418,6 +429,47 @@ expect_link "$tmp/cleared_named_pref" '^vless://[^@]+@jp-tunnel\.example\.com:44
 assert_eq false "$(nodes_read | jq '.["tunnel-named"] | has("preferred_port")')" "清空地址移除优选端口"
 assert_eq "$before_restarts" "$(<"$tmp/restarts")" "编辑优选端口不重启内核或隧道"
 assert_eq "$before_tunnel_ports" "$(nodes_read | jq -c '[.["tunnel-quick"].port, .["tunnel-named"].port]')" "本地回源端口不变"
+
+printf '==> 固定隧道原地更换 Token\n'
+: > "$tmp/menu-options"
+printf '%s\n' 'tunnel-quick' '放弃并返回' > "$tmp/choose"
+manage_edit_node </dev/null >/dev/null
+expect_absent "$tmp/menu-options" '^修改 Cloudflare Tunnel Token$'
+
+before_restarts=$(<"$tmp/restarts")
+before_nodes=$(nodes_read)
+old_named_link=$(render_node_links tunnel-named "$(jq -c '.["tunnel-named"]' <<<"$before_nodes")")
+printf '%s\n' 'tunnel-named' '修改 Cloudflare Tunnel Token' '放弃并返回' > "$tmp/choose"
+printf '%s\n' 'cancelled-test-token' > "$tmp/input"
+CONFIRM_TUNNEL_TOKEN=0 manage_edit_node </dev/null >/dev/null
+assert_eq 'test-token' "$(<"$CF_NAMED_TOKEN")" "取消确认不修改 Token"
+assert_eq "$before_restarts" "$(<"$tmp/restarts")" "取消确认不重启隧道"
+
+printf '%s\n' 'tunnel-named' '修改 Cloudflare Tunnel Token' '放弃并返回' > "$tmp/choose"
+printf '%s\n' ' rotated-test-token ' > "$tmp/input"
+manage_edit_node </dev/null > "$tmp/rotated_token"
+expect_link "$tmp/menu-options" '^修改 Cloudflare Tunnel Token$'
+expect_link "$tmp/rotated_token" '节点已重新连接'
+expect_absent "$tmp/rotated_token" 'rotated-test-token'
+grep -Fx -- "$old_named_link" "$tmp/rotated_token" >/dev/null
+assert_eq 'rotated-test-token' "$(<"$CF_NAMED_TOKEN")" "保存去除首尾空白的新 Token"
+assert_eq 'rotated-test-token' "$(<"$tmp/running-token")" "隧道重启使用新 Token"
+assert_eq "$CF_NAMED_TOKEN" "$(find "$CF_NAMED_TOKEN" -perm 0600 -print)" "Token 文件仅所有者可读写"
+assert_eq "$before_nodes" "$(nodes_read)" "更新 Token 不改变任何节点配置"
+assert_eq "$before_restarts"$'\n'"$CF_NAMED_SERVICE" "$(<"$tmp/restarts")" "只重启固定隧道"
+
+before_restarts=$(<"$tmp/restarts")
+printf '%s\n' 'tunnel-named' '修改 Cloudflare Tunnel Token' '放弃并返回' > "$tmp/choose"
+printf '%s\n' 'rejected-test-token' > "$tmp/input"
+(
+  sleep() { :; }
+  manage_edit_node </dev/null > "$tmp/rejected_token" 2>&1
+)
+expect_link "$tmp/rejected_token" '新 Token 未能连通，已恢复原 Token'
+expect_absent "$tmp/rejected_token" '节点已重新连接|rejected-test-token'
+assert_eq 'rotated-test-token' "$(<"$CF_NAMED_TOKEN")" "启动后连不通时回滚 Token"
+assert_eq 'rotated-test-token' "$(<"$tmp/running-token")" "使用旧 Token 重新启动隧道"
+assert_eq "$before_restarts"$'\n'"$CF_NAMED_SERVICE"$'\n'"$CF_NAMED_SERVICE" "$(<"$tmp/restarts")" "连接失败时只重启固定隧道并回滚"
 
 printf '==> 批量卸载节点\n'
 printf '%s\n' "$protocols" > "$tmp/choose"
