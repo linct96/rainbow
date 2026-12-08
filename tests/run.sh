@@ -71,6 +71,7 @@ gum() {
       case "${!#}" in
         '是否现在申请 Cloudflare ACME 证书？'|'确认删除选中的节点？'|'确认覆盖重建？') return 0 ;;
         '确认立即更换 Token 并重连隧道？'*) [[ "${CONFIRM_TUNNEL_TOKEN:-1}" == 1 ]] ;;
+        '确认申请新证书并迁移这些节点？'*|'确认在新证书签发后卸载上述节点？') return 0 ;;
         *"是否走 Cloudflare CDN"*) printf "unexpected CDN prompt\n" >> "$tmp/prompt-order"; return 1 ;;
         '是否让本次所选节点默认走 WARP 出站？')
           printf 'warp\n' >> "$tmp/prompt-order"
@@ -88,16 +89,33 @@ gum() {
   esac
 }
 ui_title() { :; }
+flock() { [[ "$*" == '-n 9' ]]; }
 ss() { :; }
 ip() { :; }
 detect_reality_sni() { printf 'www.kernel.org\n'; }
-configure_acme_interactive() {
-  ensure_self_signed_cert
-  mkdir -p "$(dirname "$ACME_CERT")"
-  cp "$SELF_CERT" "$ACME_CERT"
-  cp "$SELF_KEY" "$ACME_KEY"
-  printf 'example.com\n' > "$TLS_DOMAIN_FILE"
+ensure_lego() {
+  mkdir -p "$ACME_HOME"
+  install -m 0755 "$tmp/lego" "$LEGO_BIN"
 }
+
+cat > "$tmp/lego" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "${ACME_ISSUE_FAIL:-0}" != 1 && -s "$CF_DNS_API_TOKEN_FILE" ]] || exit 1
+domain= path=
+while (( $# )); do
+  case "$1" in
+    --domains) domain=${domain:-$2}; shift ;;
+    --path) path=$2; shift ;;
+  esac
+  shift
+done
+mkdir -p "$path/certificates"
+cert_domain=${ACME_CERT_OVERRIDE:-$domain}
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+  -subj "/CN=$cert_domain" -addext "subjectAltName=DNS:$cert_domain,DNS:*.$cert_domain" \
+  -out "$path/certificates/$domain.crt" -keyout "$path/certificates/$domain.key" 2>/dev/null
+EOF
 
 cat > "$tmp/core" <<'EOF'
 #!/usr/bin/env bash
@@ -115,9 +133,46 @@ EOF
 ensure_xray() { mkdir -p "$XRAY_HOME" && install -m 0755 "$tmp/core" "$XRAY_BIN"; }
 ensure_sing_box() { mkdir -p "$SING_BOX_HOME" && install -m 0755 "$tmp/core" "$SING_BOX_BIN"; }
 ensure_cloudflared() { mkdir -p "$CF_HOME"; }
+install() {
+  command install "$@" || return 1
+  if [[ "${INTERRUPT_ACME_PUBLISH:-0}" == 1 && "${!#}" == "$ACME_CERT" ]]; then
+    bash -c 'kill -TERM "$PPID"'
+  fi
+}
 systemctl() {
-  [[ "$1" != "restart" ]] || printf '%s\n' "$2" >> "$tmp/restarts"
+  [[ "$1" != "restart" ]] || printf '%s\n' "${@:2}" >> "$tmp/restarts"
   case "$*" in
+    "is-active --quiet $XRAY_SERVICE") [[ -f "$XRAY_CONFIG" ]] ;;
+    "is-active --quiet $SING_BOX_SERVICE") [[ -f "$SING_BOX_CONFIG" ]] ;;
+    "is-active --quiet $ACME_TIMER") [[ -f "$tmp/timer-active" ]] ;;
+    "is-enabled --quiet $ACME_TIMER") [[ -f "$tmp/timer-enabled" ]] ;;
+    "enable --now $ACME_TIMER")
+      touch "$tmp/timer-enabled"
+      [[ "${ACME_TIMER_FAIL:-0}" != 1 ]] && touch "$tmp/timer-active"
+      ;;
+    "stop $ACME_TIMER")
+      [[ "${ACME_TIMER_FAIL:-0}" != 1 ]] || return 1
+      rm -f "$tmp/timer-active"
+      ;;
+    "disable $ACME_TIMER") rm -f "$tmp/timer-enabled" ;;
+    "show --property=InvocationID --value $XRAY_SERVICE"|"show --property=InvocationID --value $SING_BOX_SERVICE")
+      printf '%s-invocation\n' "${!#}"
+      ;;
+    "daemon-reload")
+      if [[ -f "$SYSTEMD_DIR/$CF_QUICK_SERVICE.service" ]] &&
+         grep -Fxq "Requires=$XRAY_SERVICE.service" "$SYSTEMD_DIR/$CF_QUICK_SERVICE.service"; then
+        touch "$tmp/quick-requires-xray"
+      else
+        rm -f "$tmp/quick-requires-xray"
+      fi
+      ;;
+    "restart $XRAY_SERVICE $SING_BOX_SERVICE")
+      if [[ -f "$tmp/quick-requires-xray" ]]; then
+        printf 'INF |  https://changed.trycloudflare.com  |\n' > "$CF_QUICK_LOG"
+        quick_tunnel_refresh
+      fi
+      [[ "$(acme_domain)" != "${REJECT_ACME_RESTART_DOMAIN:-}" ]]
+      ;;
     "restart $CF_QUICK_SERVICE")
       printf 'INF |  https://fresh.trycloudflare.com  |\n' > "$CF_QUICK_LOG"
       quick_tunnel_refresh
@@ -154,7 +209,7 @@ printf '==> 首次引导、批量搭建与分享\n'
 PUBLIC_IPV4='198.51.100.10'
 protocols='raw;xhttp;xhttp-tls;xhttp-h3;ws;tunnel-quick;tunnel-named;tuic;anytls;hysteria2'
 printf '%s\n' "$protocols" > "$tmp/choose"
-printf '%s\n' ' jp ' '__ACCEPT_DEFAULT__' '' ' jp-ws ' '  ' '' ' jp-tunnel.example.com ' ' test-token ' '' > "$tmp/input"
+printf '%s\n' ' jp ' 'example.com' 'dns-test-token' '__ACCEPT_DEFAULT__' '' ' jp-ws ' '  ' '' ' jp-tunnel.example.com ' ' test-token ' '' > "$tmp/input"
 onboarding_wizard </dev/null > "$tmp/deployed"
 assert_eq jp "$(node_host_prefix)" "首次引导保存节点前缀"
 assert_eq 'test-token' "$(<"$CF_NAMED_TOKEN")" "固定隧道 Token 去除首尾空白"
@@ -471,8 +526,119 @@ assert_eq 'rotated-test-token' "$(<"$CF_NAMED_TOKEN")" "启动后连不通时回
 assert_eq 'rotated-test-token' "$(<"$tmp/running-token")" "使用旧 Token 重新启动隧道"
 assert_eq "$before_restarts"$'\n'"$CF_NAMED_SERVICE"$'\n'"$CF_NAMED_SERVICE" "$(<"$tmp/restarts")" "连接失败时只重启固定隧道并回滚"
 
+printf '==> ACME 证书同域名更新、换域名失败回滚、迁移及卸载\n'
+nodes_set tuic "$(nodes_read | jq -c '.tuic | .address = .sni')"
+before_nodes=$(nodes_read)
+: > "$tmp/menu-options"
+printf '%s\n' 'EXAMPLE.COM.' 'dns-test-token-updated' > "$tmp/input"
+configure_acme_interactive </dev/null > "$tmp/acme-same"
+expect_absent "$tmp/menu-options" '更新节点证书|卸载不兼容的节点'
+assert_eq "$before_nodes" "$(nodes_read)" "同域名更新不修改节点"
+assert_eq 'dns-test-token-updated' "$(<"$ACME_TOKEN_FILE")" "同域名更新保存新续期凭据"
+
+# 模拟升级前由 Requires 绑定 Xray、连带重启就会改域名的临时隧道。
+quick_unit="$SYSTEMD_DIR/$CF_QUICK_SERVICE.service"
+sed "s/^Wants=/Requires=/" "$quick_unit" > "$tmp/legacy-quick-unit"
+cp "$tmp/legacy-quick-unit" "$quick_unit"
+systemctl daemon-reload
+printf '# 原有自定义注释\n' >> "$SYSTEMD_DIR/$ACME_TIMER"
+printf '# 原有自定义注释\n' >> "$SYSTEMD_DIR/$ACME_SERVICE.service"
+old_timer=$(<"$SYSTEMD_DIR/$ACME_TIMER")
+old_acme_service=$(<"$SYSTEMD_DIR/$ACME_SERVICE.service")
+old_cert=$(<"$ACME_CERT")
+old_key=$(<"$ACME_KEY")
+old_xray=$(<"$XRAY_CONFIG")
+old_sb=$(<"$SING_BOX_CONFIG")
+before_restarts=$(<"$tmp/restarts")
+assert_old_acme_state() {
+  assert_eq 'example.com' "$(acme_domain)" "根域名不变"
+  assert_eq 'dns-test-token-updated' "$(<"$ACME_TOKEN_FILE")" "保留旧续期凭据"
+  assert_eq "$old_cert" "$(<"$ACME_CERT")" "保留旧证书"
+  assert_eq "$old_key" "$(<"$ACME_KEY")" "保留旧私钥"
+  assert_eq "$old_xray" "$(<"$XRAY_CONFIG")" "保留旧 Xray 配置"
+  assert_eq "$old_sb" "$(<"$SING_BOX_CONFIG")" "保留旧 sing-box 配置"
+  assert_eq "$before_nodes" "$(nodes_read)" "保留原有节点"
+  assert_eq "$old_timer" "$(<"$SYSTEMD_DIR/$ACME_TIMER")" "保留原 timer 单元文件"
+  assert_eq "$old_acme_service" "$(<"$SYSTEMD_DIR/$ACME_SERVICE.service")" "保留原续期 service 单元文件"
+  if ! cmp -s "$tmp/legacy-quick-unit" "$quick_unit" || [[ ! -f "$tmp/quick-requires-xray" ]]; then
+    echo '回滚后未恢复原隧道依赖' >&2
+    exit 1
+  fi
+}
+printf '%s\n' 'example.net' > "$tmp/input"
+printf '%s\n' '取消' > "$tmp/choose"
+configure_acme_interactive </dev/null > "$tmp/acme-cancelled"
+assert_old_acme_state
+
+printf '%s\n' 'example.com' 'new-dns-token' > "$tmp/input"
+if ACME_CERT_OVERRIDE=wrong.example configure_acme_interactive </dev/null > "$tmp/acme-invalid-same" 2>&1; then
+  echo '同域名更新也应拒绝错误 SAN' >&2
+  exit 1
+fi
+assert_old_acme_state
+cmp "$ACME_CERT" "$ACME_DATA/certificates/example.com.crt"
+cmp "$ACME_KEY" "$ACME_DATA/certificates/example.com.key"
+
+for failure in 'ACME_ISSUE_FAIL=1' 'ACME_CERT_OVERRIDE=wrong.example' 'INTERRUPT_ACME_PUBLISH=1' \
+  'REJECT_CORE_CONFIG=1' 'REJECT_ACME_RESTART_DOMAIN=example.net' 'ACME_TIMER_FAIL=1'; do
+  if [[ "$failure" == ACME_TIMER_FAIL=* ]]; then
+    rm -f "$tmp/timer-active" "$tmp/timer-enabled"
+  fi
+  before_restarts=$(<"$tmp/restarts")
+  printf '%s\n' 'example.net' 'new-dns-token' > "$tmp/input"
+  printf '%s\n' '更新节点证书' > "$tmp/choose"
+  if (export "${failure?}"; configure_acme_interactive </dev/null) > "$tmp/acme-rejected" 2>&1; then
+    echo "更新失败不应提交：$failure" >&2
+    exit 1
+  fi
+  assert_old_acme_state
+  expect_absent "$tmp/acme-rejected" '重新导入以下链接'
+  if [[ -e "$ACME_DATA/certificates/example.net.crt" || -e "$ACME_DATA/certificates/example.net.key" ]]; then
+    echo "回滚后不应保留新域名的续期产物：$failure" >&2
+    exit 1
+  fi
+  if [[ "$failure" == REJECT_ACME_RESTART_DOMAIN=* || "$failure" == ACME_TIMER_FAIL=* ]]; then
+    cores=$'\n'"$XRAY_SERVICE"$'\n'"$SING_BOX_SERVICE"
+    assert_eq "$before_restarts$cores$cores" "$(<"$tmp/restarts")" "应用失败后以原证书重启内核"
+  else
+    assert_eq "$before_restarts" "$(<"$tmp/restarts")" "签发、校验失败或提前终止不重启内核"
+  fi
+done
+[[ ! -e "$tmp/timer-active" && ! -e "$tmp/timer-enabled" ]]
+
+printf '%s\n' 'example.net' 'new-dns-token' > "$tmp/input"
+printf '%s\n' '更新节点证书' > "$tmp/choose"
+configure_acme_interactive </dev/null > "$tmp/acme-migrated"
+assert_eq 'example.net' "$(acme_domain)" "切换根域名"
+assert_eq 'new-dns-token' "$(<"$ACME_TOKEN_FILE")" "换域名后保存新续期凭据"
+assert_eq 'rotated-test-token' "$(<"$CF_NAMED_TOKEN")" "固定隧道 Token 不变"
+expect_link "$quick_unit" '^Wants=rainbow-xray\.service$'
+assert_eq "$(jq -S 'del(.ws.sni, .["xhttp-tls"].sni, .["xhttp-h3"].sni, .tuic.sni, .tuic.address, .anytls.sni, .hysteria2.sni)' <<<"$before_nodes")" \
+  "$(nodes_read | jq -S 'del(.ws.sni, .["xhttp-tls"].sni, .["xhttp-h3"].sni, .tuic.sni, .tuic.address, .anytls.sni, .hysteria2.sni)')" "ACME 节点只更新 SNI 及同名入口，其余配置和临时隧道域名不变"
+expect_link "$tmp/acme-migrated" 'jp-ws\.example\.com → jp-ws\.example\.net'
+expect_link "$tmp/acme-migrated" 'Origin Rule 匹配 Hostname 等于 jp-ws\.example\.net'
+expect_link "$tmp/acme-migrated" '^vless://.*sni=jp-ws\.example\.net.*host=jp-ws\.example\.net'
+expect_link "$tmp/acme-migrated" 'DNS 解析：将 example\.net 指向 .*仅 DNS'
+expect_link "$tmp/acme-migrated" '^tuic://[^@]+@example\.net:.*sni=example\.net'
+expect_link "$XRAY_CONFIG" 'jp-ws\.example\.net'
+
+acme_renew > "$tmp/acme-renewed"
+expect_link "$tmp/acme-renewed" '已续期并重载服务'
+assert_eq 'example.net' "$(acme_domain)" "自动续期使用迁移后的根域名"
+cmp "$ACME_CERT" "$ACME_DATA/certificates/example.net.crt"
+
+before_nodes=$(nodes_read)
+printf '%s\n' 'jp-ws.example.net' 'other-dns-token' > "$tmp/input"
+printf '%s\n' '卸载不兼容的节点' > "$tmp/choose"
+configure_acme_interactive </dev/null > "$tmp/acme-uninstalled"
+assert_eq 'jp-ws.example.net' "$(acme_domain)" "卸载路径也切换到新证书"
+assert_eq "$(jq -S 'del(.["xhttp-tls"], .["xhttp-h3"], .tuic, .anytls, .hysteria2)' <<<"$before_nodes")" \
+  "$(nodes_read | jq -S .)" "只卸载新证书不覆盖的 ACME 节点；保留 WS、REALITY 和隧道"
+assert_eq 5 "$(jq '.inbounds | length' "$XRAY_CONFIG")" "卸载后 Xray 配置更新"
+assert_eq 0 "$(jq '.inbounds | length' "$SING_BOX_CONFIG")" "卸载后 sing-box 配置更新"
+
 printf '==> 批量卸载节点\n'
-printf '%s\n' "$protocols" > "$tmp/choose"
+nodes_read | jq -r 'keys | join(";")' > "$tmp/choose"
 manage_remove_nodes </dev/null >/dev/null
 assert_eq '{}' "$(nodes_read | jq -c .)" "已删除全部节点记录"
 assert_eq $'[]\n[]' "$(jq -c '.inbounds' "$XRAY_CONFIG" "$SING_BOX_CONFIG")" "两个内核均已清空入站"

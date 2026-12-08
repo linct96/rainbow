@@ -393,6 +393,7 @@ ensure_base_deps() {
   for cmd in curl jq openssl tar unzip; do
     command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
   done
+  command -v flock >/dev/null 2>&1 || missing+=(util-linux)
   [[ ${#missing[@]} -eq 0 ]] && return 0
 
   ui_info "正在安装缺失的基础依赖：${missing[*]}"
@@ -668,7 +669,7 @@ cert_sha256_pin() {
 }
 
 install_acme_timer() {
-  cat > "$SYSTEMD_DIR/${ACME_SERVICE}.service" <<EOF
+  cat > "$SYSTEMD_DIR/${ACME_SERVICE}.service" <<EOF || return 1
 [Unit]
 Description=Rainbow ACME Certificate Renewal
 After=network-online.target
@@ -679,7 +680,7 @@ Type=oneshot
 ExecStart=$RAINBOW_BIN --acme-renew
 EOF
 
-  cat > "$SYSTEMD_DIR/${ACME_TIMER}" <<EOF
+  cat > "$SYSTEMD_DIR/${ACME_TIMER}" <<EOF || return 1
 [Unit]
 Description=Daily Rainbow ACME Renewal
 
@@ -705,114 +706,307 @@ restart_active_cores() {
   return "$failed"
 }
 
-acme_renew() {
+# 仅在子 shell 中调用，进程退出时自动释放锁。
+acme_lock() {
+  exec 9>"$ACME_HOME/.update-lock" || return 1
+  flock -n 9 || {
+    ui_warn "另一个 ACME 更新正在执行，或 flock 不可用，请稍后重试。"
+    return 1
+  }
+}
+
+acme_renew() (
   local domain src_cert src_key
+  [[ -d "$ACME_HOME" ]] || return 1
+  acme_lock || return 1
   domain=$(acme_domain) || return 1
   [[ -x "$LEGO_BIN" && -s "$ACME_TOKEN_FILE" && -n "$domain" ]] || return 1
   CF_DNS_API_TOKEN_FILE="$ACME_TOKEN_FILE" "$LEGO_BIN" renew \
     --days 30 --dns cloudflare --domains "$domain" --domains "*.$domain" --path "$ACME_DATA" || return 1
   src_cert="$ACME_DATA/certificates/${domain}.crt"
   src_key="$ACME_DATA/certificates/${domain}.key"
-  [[ -s "$src_cert" && -s "$src_key" ]] || return 1
   if cmp -s "$src_cert" "$ACME_CERT" && cmp -s "$src_key" "$ACME_KEY"; then
     ui_info "ACME 证书暂无需续期"
     return 0
   fi
-  install -m 0644 "$src_cert" "$ACME_CERT"
-  install -m 0600 "$src_key" "$ACME_KEY"
+  if ! acme_validate_certificate "$domain" "$src_cert" "$src_key"; then
+    ui_error "续期产物未通过证书校验，保留当前证书。"
+    return 1
+  fi
+  install -m 0644 "$src_cert" "$ACME_CERT" || return 1
+  install -m 0600 "$src_key" "$ACME_KEY" || return 1
   if ! restart_active_cores; then
     ui_error "ACME 证书已续期保存，但部分服务重启失败，请检查：systemctl status ${XRAY_SERVICE} ${SING_BOX_SERVICE}"
     return 1
   fi
   ui_info "ACME 证书已续期并重载服务"
+)
+
+acme_uncovered_nodes() {
+  jq -c --arg d "$1" '
+    def covered:
+      ascii_downcase | . == $d or
+        (endswith("." + $d) and (rtrimstr("." + $d) | length > 0 and (contains(".") | not)));
+    with_entries(select(
+      (.key == "xhttp-tls" or .key == "xhttp-h3" or .key == "ws" or .value.tls_mode == "acme")
+      and ((.value.sni // "" | covered) | not)))
+  ' <<<"$2"
 }
 
-acme_dependent_nodes() {
-  nodes_read | jq -r '
-    to_entries[]
-    | select(.key == "xhttp-tls" or .key == "xhttp-h3" or .key == "ws" or .value.tls_mode == "acme")
-    | .key
-  '
+acme_migrate_nodes() {
+  local domain=$1 old_domain=$2 draft=$3 affected=$4
+  local key sni normalized label target
+  while IFS= read -r key; do
+    sni=$(jq -r --arg k "$key" '.[$k].sni // ""' <<<"$affected") || return 1
+    normalized=$(printf '%s' "$sni" | tr '[:upper:]' '[:lower:]')
+    target=$domain
+    if [[ -n "$old_domain" && "$normalized" == *."$old_domain" ]]; then
+      label=${normalized%."$old_domain"}
+      if [[ "$label" != *.* ]] && valid_domain "$label.$domain"; then
+        target="$label.$domain"
+      fi
+    fi
+    draft=$(jq --arg k "$key" --arg sni "$sni" --arg target "$target" '
+      .[$k] |= (.sni = $target |
+        if $sni != "" and (.address // "" | ascii_downcase) == ($sni | ascii_downcase)
+          then .address = $target else . end |
+        if $sni != "" and (.preferred_address // "" | ascii_downcase) == ($sni | ascii_downcase)
+          then .preferred_address = $target else . end)
+    ' <<<"$draft") || return 1
+  done < <(jq -r 'keys[]' <<<"$affected")
+  printf '%s\n' "$draft"
 }
 
-# 检查指定根域名（含一级泛域名）是否覆盖所有依赖 ACME 证书的现有节点
-acme_domain_covers_nodes() {
-  local domain=$1
-  nodes_read | jq -e --arg d "$domain" '
-    [to_entries[]
-     | select(.key == "xhttp-tls" or .key == "xhttp-h3" or .key == "ws" or .value.tls_mode == "acme")
-     | .value.sni // ""]
-    | all(
-        . == $d
-        or (endswith("." + $d)
-            and (.[0 : (length - ($d | length) - 1)] | (length > 0 and (contains(".") | not))))
-      )
-  ' >/dev/null 2>&1
+acme_validate_certificate() {
+  local domain=$1 cert=$2 key=$3 names cert_pub key_pub
+  openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1 || return 1
+  names=$(openssl x509 -in "$cert" -noout -ext subjectAltName) || return 1
+  names=$(printf ',%s,' "${names#*$'\n'}" | tr -d '[:space:]')
+  [[ "$names" == *",DNS:${domain},"* && "$names" == *",DNS:*.${domain},"* ]] || return 1
+  cert_pub=$(openssl x509 -in "$cert" -noout -pubkey) || return 1
+  key_pub=$(openssl pkey -in "$key" -passin pass: -pubout) || return 1
+  [[ -n "$cert_pub" && "$cert_pub" == "$key_pub" ]]
 }
 
-configure_acme_interactive() {
-  local domain default_domain="" token tmp_token src_cert src_key
+acme_restart_cores() {
+  local svc id i=0
+  local -a ids=()
+  run_spin "正在重启内核服务..." systemctl restart "$@" || return 1
+  for svc; do
+    id=$(systemctl show --property=InvocationID --value "$svc") || return 1
+    [[ -n "$id" ]] || return 1
+    ids+=("$id")
+  done
+  sleep 1  # Type=simple 的启动命令返回时，内核尚可能在初始化。
+  for svc; do
+    systemctl is-active --quiet "$svc" &&
+      [[ "$(systemctl show --property=InvocationID --value "$svc")" == "${ids[i]}" ]] || return 1
+    i=$((i + 1))
+  done
+}
+
+acme_apply_update() (
+  local domain=$1 issue_dir=$2 draft=$3 affected=$4
+  local backup slot file svc restore_ok=1 restart_attempted=0 units_changed=0 committed=0
+  local timer_active=0 timer_enabled=0 timer_attempted=0 timer_restored=1
+  local cert_dir="$issue_dir/data/certificates"
+  local -a issued=()
+  local -a files=("$ACME_CERT" "$ACME_KEY" "$TLS_DOMAIN_FILE" "$ACME_TOKEN_FILE")
+  for file in "$cert_dir/$domain".*; do
+    [[ -f "$file" ]] || continue
+    issued+=("$file")
+    files+=("$ACME_DATA/certificates/${file##*/}")
+  done
+  if systemctl is-active --quiet "$ACME_TIMER"; then timer_active=1; fi
+  if systemctl is-enabled --quiet "$ACME_TIMER"; then timer_enabled=1; fi
+  if (( ! timer_active || ! timer_enabled )); then
+    files+=("$SYSTEMD_DIR/$ACME_TIMER" "$SYSTEMD_DIR/$ACME_SERVICE.service")
+  fi
+  local -a active=() tunnel_units=()
+  local update_xray=0 update_sb=0
+  if jq -e 'any(.[]; .core == "xray")' <<<"$affected" >/dev/null; then
+    files+=("$XRAY_CONFIG")
+    update_xray=1
+  fi
+  if jq -e 'any(.[]; .core == "sing-box")' <<<"$affected" >/dev/null; then
+    files+=("$SING_BOX_CONFIG")
+    update_sb=1
+  fi
+  [[ "$affected" == '{}' ]] || files+=("$NODES_FILE")
+  for svc in "$XRAY_SERVICE" "$SING_BOX_SERVICE"; do
+    if systemctl is-active --quiet "$svc"; then
+      active+=("$svc")
+      if [[ "$svc" == "$XRAY_SERVICE" ]]; then
+        for file in "$SYSTEMD_DIR/$CF_QUICK_SERVICE.service" "$SYSTEMD_DIR/$CF_NAMED_SERVICE.service"; do
+          if [[ -f "$file" ]] && grep -Fxq "Requires=$XRAY_SERVICE.service" "$file"; then
+            tunnel_units+=("$file")
+            files+=("$file")
+          fi
+        done
+      fi
+    fi
+  done
+
+  backup=$(mktemp -d "$ACME_HOME/.backup.XXXXXX") || return 1
+  if ! printf '%s\n' "${files[@]}" > "$backup/paths"; then
+    rm -rf "$backup"
+    return 1
+  fi
+  for slot in "${!files[@]}"; do
+    file=${files[slot]}
+    if [[ -e "$file" ]] && ! cp -p "$file" "$backup/$slot"; then
+      rm -rf "$backup"
+      ui_error "无法备份现有配置，未执行切换。"
+      return 1
+    fi
+  done
+
+  # 由 EXIT trap 调用。
+  # shellcheck disable=SC2329
+  rollback_acme_update() {
+    trap '' INT HUP TERM
+    if (( committed )); then
+      rm -rf "$backup"
+      return
+    fi
+    if (( timer_attempted )); then
+      (( timer_active )) || systemctl stop "$ACME_TIMER" || timer_restored=0
+      (( timer_enabled )) || systemctl disable "$ACME_TIMER" || timer_restored=0
+    fi
+    for slot in "${!files[@]}"; do
+      file=${files[slot]}
+      if [[ -f "$backup/$slot" ]]; then
+        cp -p "$backup/$slot" "$file" || restore_ok=0
+      else
+        rm -f "$file" || restore_ok=0
+      fi
+    done
+    if (( restore_ok && restart_attempted )) && ! acme_restart_cores "${active[@]}"; then
+      ui_warn "原服务重启失败，请检查：systemctl status ${active[*]}"
+    fi
+    # 回滚重启也先使用未绑定隧道的单位定义，之后再恢复原依赖。
+    if (( units_changed || timer_attempted )); then
+      systemctl daemon-reload || restore_ok=0
+    fi
+    if (( restore_ok && timer_restored )); then
+      rm -rf "$backup"
+      ui_error "ACME 切换失败，已恢复原证书与节点配置。"
+    else
+      ui_error "ACME 切换失败，部分配置未能恢复，原配置备份位于：$backup"
+    fi
+  }
+  trap rollback_acme_update EXIT
+  trap 'exit 1' INT HUP TERM
+
+  install -m 0644 "$cert_dir/$domain.crt" "$ACME_CERT" &&
+    install -m 0600 "$cert_dir/$domain.key" "$ACME_KEY" &&
+    { [[ "$affected" == '{}' ]] || nodes_write "$draft"; } &&
+    { (( ! update_xray )) || apply_core xray config-only; } &&
+    { (( ! update_sb )) || apply_core sing-box config-only; } &&
+    install -m 0600 "$issue_dir/token" "$ACME_TOKEN_FILE" &&
+    printf '%s\n' "$domain" > "$TLS_DOMAIN_FILE" || return 1
+  for file in "${issued[@]}"; do
+    install -m 0600 "$file" "$ACME_DATA/certificates/${file##*/}" || return 1
+  done
+  # 旧版 Requires 会连带重启隧道，临时隧道会因此更换域名。
+  if (( ${#tunnel_units[@]} )); then
+    units_changed=1
+    for file in "${tunnel_units[@]}"; do
+      sed "s/^Requires=${XRAY_SERVICE}\.service$/Wants=${XRAY_SERVICE}.service/" "$file" > "$backup/unit" &&
+        install -m 0644 "$backup/unit" "$file" || return 1
+    done
+    systemctl daemon-reload || return 1
+  fi
+  if (( ${#active[@]} )); then
+    restart_attempted=1
+    acme_restart_cores "${active[@]}" || return 1
+  fi
+  if (( ! timer_active || ! timer_enabled )); then
+    timer_attempted=1
+    install_acme_timer || return 1
+  fi
+  committed=1
+)
+
+configure_acme_interactive() (
+  local domain default_domain token issue_dir orig draft affected keys action="" key node
   default_domain=$(acme_domain || true)
   domain=$(ui_input "根域名：" "$default_domain" "example.com") || return 1
   domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]' | sed 's/\.$//')
   valid_domain "$domain" || { ui_error "域名格式无效：$domain"; return 1; }
 
-  if ! acme_domain_covers_nodes "$domain"; then
-    local dep_keys dep_key dep_list=""
-    dep_keys=$(acme_dependent_nodes)
-    while IFS= read -r dep_key; do
-      [[ -n "$dep_key" ]] || continue
-      dep_list+="${dep_list:+、}$(node_type_title "$dep_key")"
-    done <<<"$dep_keys"
-    ui_error "以下现有节点使用的域名不被 ${domain} / *.${domain} 覆盖：${dep_list}"
-    ui_warn "同域名可直接更新证书或更换 Token；如需更换根域名，请先执行「移除 ACME 证书」或卸载上述节点后再申请。"
-    return 1
+  orig=$(nodes_read) || return 1
+  draft=$orig
+  affected='{}'
+  if [[ "$domain" != "$default_domain" ]]; then
+    affected=$(acme_uncovered_nodes "$domain" "$orig") || return 1
+  fi
+  if [[ "$affected" != '{}' ]]; then
+    keys=$(jq -r 'keys[]' <<<"$affected") || return 1
+    ui_warn "新证书 ${domain} / *.${domain} 不覆盖以下节点："
+    while IFS= read -r key; do
+      printf '  %s：%s\n' "$(node_type_title "$key")" "$(jq -r --arg k "$key" '.[$k].sni // "未设置"' <<<"$affected")"
+    done <<<"$keys"
+    action=$(ui_choose "请选择如何处理这些节点：" "更新节点证书" "卸载不兼容的节点" "取消") || return 0
+    case "$action" in
+      "更新节点证书")
+        draft=$(acme_migrate_nodes "$domain" "$default_domain" "$orig" "$affected") || return 1
+        while IFS= read -r key; do
+          local new_sni
+          node=$(jq -c --arg k "$key" '.[$k]' <<<"$draft")
+          new_sni=$(jq -r '.sni' <<<"$node")
+          printf '  %s：%s → %s\n' "$(node_type_title "$key")" \
+            "$(jq -r --arg k "$key" '.[$k].sni // "未设置"' <<<"$affected")" "$new_sni"
+          render_deploy_tips "$key" "$node"
+          if jq -e '.core == "sing-box" and .address == .sni' <<<"$node" >/dev/null; then
+            printf '    DNS 解析：将 %s 指向 %s（仅 DNS，不走 Cloudflare CDN）\n' "$new_sni" "$(origin_ip_hint)"
+          fi
+        done <<<"$keys"
+        ui_confirm "确认申请新证书并迁移这些节点？（请先准备上述 DNS/CDN 配置）" false || return 0
+        ;;
+      "卸载不兼容的节点")
+        ui_confirm "确认在新证书签发后卸载上述节点？" false || return 0
+        draft=$(jq --argjson affected "$affected" 'del(.[$affected | keys[]])' <<<"$orig") || return 1
+        ;;
+      *) return 0 ;;
+    esac
   fi
 
   token=$(ui_input --password "Cloudflare API Token：" "" "需 Zone:Read 与 DNS:Edit 权限") || return 1
   [[ -n "$token" ]] || { ui_error "Token 不能为空"; return 1; }
 
   ensure_lego || return 1
-  install -d -m 0700 "$ACME_HOME" "$ACME_DATA" "$(dirname "$ACME_CERT")"
-  tmp_token=$(mktemp)
-  chmod 0600 "$tmp_token"
-  printf '%s\n' "$token" > "$tmp_token"
+  install -d -m 0700 "$ACME_HOME" "$ACME_DATA/accounts" "$ACME_DATA/certificates" "$(dirname "$ACME_CERT")" || return 1
+  acme_lock || return 1
+  issue_dir=$(mktemp -d "$ACME_HOME/.issue.XXXXXX") || return 1
+  trap 'rm -rf "$issue_dir"' EXIT
+  (umask 077; printf '%s\n' "$token" > "$issue_dir/token") &&
+    mkdir "$issue_dir/data" && ln -s "$ACME_DATA/accounts" "$issue_dir/data/accounts" || return 1
 
-  if ! run_spin "正在向 Let's Encrypt 申请 ${domain} 与 *.${domain} 证书..." \
-      env CF_DNS_API_TOKEN_FILE="$tmp_token" "$LEGO_BIN" run \
-        --accept-tos --server letsencrypt --dns cloudflare \
-        --domains "$domain" --domains "*.$domain" --path "$ACME_DATA"; then
-    rm -f "$tmp_token"
+  run_spin "正在向 Let's Encrypt 申请 ${domain} 与 *.${domain} 证书..." \
+    env CF_DNS_API_TOKEN_FILE="$issue_dir/token" "$LEGO_BIN" run \
+      --accept-tos --server letsencrypt --dns cloudflare \
+      --domains "$domain" --domains "*.$domain" --path "$issue_dir/data" || return 1
+  if ! acme_validate_certificate "$domain" "$issue_dir/data/certificates/$domain.crt" "$issue_dir/data/certificates/$domain.key"; then
+    ui_error "未生成覆盖新根域名和泛域名的有效证书，已保留原证书与配置。"
     return 1
   fi
-
-  src_cert="$ACME_DATA/certificates/${domain}.crt"
-  src_key="$ACME_DATA/certificates/${domain}.key"
-  if [[ ! -s "$src_cert" || ! -s "$src_key" ]] \
-    || ! openssl x509 -in "$src_cert" -noout -checkend 0 >/dev/null 2>&1; then
-    rm -f "$tmp_token"
-    ui_error "未生成有效的证书文件，已保留原有证书与配置"
+  if [[ "$(nodes_read)" != "$orig" || "$(acme_domain || true)" != "$default_domain" ]]; then
+    ui_error "节点或证书域名在申请期间发生变化，未执行切换，请重试。"
     return 1
   fi
+  acme_apply_update "$domain" "$issue_dir" "$draft" "$affected" || return 1
 
-  install -m 0644 "$src_cert" "$ACME_CERT"
-  install -m 0600 "$src_key" "$ACME_KEY"
-  install -m 0600 "$tmp_token" "$ACME_TOKEN_FILE"
-  rm -f "$tmp_token"
-  printf '%s\n' "$domain" > "$TLS_DOMAIN_FILE"
-  local timer_ok=1
-  install_acme_timer || timer_ok=0
-  if ! restart_active_cores; then
-    ui_warn "ACME 证书已保存，但部分服务重启失败，请手动检查：systemctl status ${XRAY_SERVICE} ${SING_BOX_SERVICE}"
-    (( timer_ok )) || ui_warn "自动续期定时器启用失败，请手动检查：systemctl status ${ACME_TIMER}"
-    return 1
-  fi
-  if (( ! timer_ok )); then
-    ui_warn "ACME 证书已配置并生效，但自动续期定时器启用失败，请手动检查：systemctl status ${ACME_TIMER}"
-    return 1
+  if [[ "$action" == "更新节点证书" ]]; then
+    ui_info "节点配置已保留。请在新域名可用后重新导入以下链接："
+    while IFS= read -r key; do
+      printf '\n%s\n' "$(render_node_links "$key" "$(jq -c --arg k "$key" '.[$k]' <<<"$draft")")"
+    done <<<"$keys"
+  elif [[ "$action" == "卸载不兼容的节点" ]]; then
+    ui_info "不兼容的节点已卸载，其余节点已保留。"
   fi
   ui_info "ACME 证书配置成功，已开启每日自动续期"
-}
+)
 
 manage_tls() {
   while true; do
@@ -885,9 +1079,9 @@ nodes_read() {
 }
 
 nodes_write() {
-  install -d -m 0700 "$RAINBOW_HOME"
-  printf '%s\n' "$1" > "$NODES_FILE"
-  chmod 0600 "$NODES_FILE"
+  install -d -m 0700 "$RAINBOW_HOME" &&
+    printf '%s\n' "$1" > "$NODES_FILE" &&
+    chmod 0600 "$NODES_FILE"
 }
 
 nodes_set() {
@@ -1446,11 +1640,12 @@ apply_core() {
     return 1
   fi
 
-  if systemctl is-active --quiet "$svc" 2>/dev/null; then
+  # config-only 由调用方负责备份和重启，避免部分内核先加载新证书。
+  if [[ "${2:-}" != "config-only" ]] && systemctl is-active --quiet "$svc" 2>/dev/null; then
     was_active=1
   fi
 
-  if [[ -f "$cfg" ]]; then
+  if [[ "${2:-}" != "config-only" && -f "$cfg" ]]; then
     backup_cfg="${tmp_dir}/config.bak.json"
     cp -p "$cfg" "$backup_cfg" || { rm -rf "$tmp_dir"; return 1; }
   fi
@@ -1461,7 +1656,7 @@ apply_core() {
     return 1
   fi
 
-  if ! run_spin "正在重启 ${label}..." systemctl restart "$svc"; then
+  if [[ "${2:-}" != "config-only" ]] && ! run_spin "正在重启 ${label}..." systemctl restart "$svc"; then
     if [[ -n "$backup_cfg" ]]; then
       mv -f "$backup_cfg" "$cfg"
       if (( was_active )); then
@@ -1580,7 +1775,7 @@ setup_quick_tunnel_service() {
 [Unit]
 Description=Rainbow Cloudflare Quick Tunnel
 After=network-online.target ${XRAY_SERVICE}.service
-Requires=${XRAY_SERVICE}.service
+Wants=${XRAY_SERVICE}.service
 
 [Service]
 ExecStartPre=$(command -v truncate) -s 0 $CF_QUICK_LOG
@@ -1610,7 +1805,7 @@ setup_named_tunnel_service() {
 [Unit]
 Description=Rainbow Cloudflare Named Tunnel
 After=network-online.target ${XRAY_SERVICE}.service
-Requires=${XRAY_SERVICE}.service
+Wants=${XRAY_SERVICE}.service
 
 [Service]
 ExecStart=$CF_BIN tunnel --no-autoupdate run --token-file $CF_NAMED_TOKEN
@@ -2079,6 +2274,11 @@ manage_edit_node() {
           ui_pause
           return 0
         fi
+        if [[ "$(nodes_read | jq -c --arg k "$key" '.[$k]')" != "$orig_json" ]]; then
+          ui_warn "该节点已在其他操作中变更，请重新打开编辑菜单。"
+          ui_pause
+          return 1
+        fi
         if [[ "$core" == "xray" ]] &&
           jq -en --argjson old "$orig_json" --argjson new "$draft_json" '
             def server: del(.client_port, .preferred_address, .preferred_port);
@@ -2321,8 +2521,9 @@ deploy_nodes_interactive() {
     fi
   done
 
-  local orig_nodes draft_nodes
+  local orig_nodes draft_nodes deployment_acme_domain
   orig_nodes=$(nodes_read)
+  deployment_acme_domain=$(acme_domain || true)
   draft_nodes=$orig_nodes
 
   for t in "${selected_types[@]}"; do
@@ -2482,7 +2683,11 @@ deploy_nodes_interactive() {
       --args "${selected_types[@]}" <<<"$draft_nodes") || return 1
   fi
 
-  nodes_write "$draft_nodes"
+  if [[ "$(nodes_read)" != "$orig_nodes" || "$(acme_domain || true)" != "$deployment_acme_domain" ]]; then
+    ui_warn "节点或证书域名已变更，未应用本次搭建，请重试。"
+    return 1
+  fi
+  nodes_write "$draft_nodes" || return 1
 
   if ! apply_cores_with_rollback "$orig_nodes" "$need_xray" "$need_sb"; then
     ui_error "部署失败：内核配置应用失败，已恢复原节点配置。"
